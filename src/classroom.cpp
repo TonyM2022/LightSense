@@ -209,6 +209,7 @@ static bool startRun(const char *label, uint16_t windows, uint32_t epoch,
     runEpoch = epoch;
     runTaskId = taskId;
     runPointCode = pointCode;
+    flickerResetLowFreq();                  // 清除上一次灯具残留的低频滑窗历史
     accM = accMMax = accFI = accPst = accPstMax = accSvm = accSvmMax = accV = 0.0f;
     bestEnergy = -1.0f;
     bestFreq = 0.0f;

@@ -244,7 +244,7 @@ body.big .adv{font-size:17px;padding:12px 14px}
   </div>
   <div class="card wide">
     <div class="label">说明与局限</div>
-    <div class="meta">判定口径 (v1.1): 光照前置检查 (窗口均值 ADC 码 &lt;400 光线过暗 / &gt;3000 光线太亮, 此时 Pst/SVM 无效) → Pst^LM 取本次测量均值 ≤ 1 (IEC TR 61547-1), SVM 取本次测量均值 ≤ 0.4 (IEC TR 63158, EU 2024 生态设计限值); 波动深度与主频仅展示不判定。局限: ① 单测点只反映测点位置光照, 教室验收应多点测量 (中心+四角) 并用标签区分; ② 30s/1min 档 Pst^LM 为短时估计, 标准口径 10min (可选 10min 档); ③ 4.88Hz 频率分辨率, &lt;15Hz 主频精度有限; ④ 旧版本记录为旧口径判定或无 SVM/光照, 建议清空重测; ⑤ 同一灯具定期复查请填写完全相同的标签 (输入框提供历史标签下拉), 才会被趋势分析归为同一灯具; 趋势分析只用带日期的记录 —— 网页发起的测量自动带浏览器日期, 联网 (已配 OneNET WiFi) 时按键发起的测量也带日期; ⑥ 记录上限 80 条 (约 16 次 5 点巡检), 记录满后无法开始新的测量, 请先「导出 CSV」再「清空记录」; 清空会同时清除全部巡检任务 (记录清空后任务归属无意义)。</div>
+    <div class="meta">判定口径 (v1.1): 光照前置检查 (窗口均值 ADC 码 &lt;400 光线过暗 / &gt;3000 光线太亮, 此时 Pst/SVM 无效) → Pst^LM 取本次测量均值 ≤ 1 (IEC TR 61547-1), SVM 取本次测量均值 ≤ 0.4 (IEC TR 63158, EU 2024 生态设计限值); 波动深度与主频仅展示不判定。局限: ① 单测点只反映测点位置光照, 教室验收应多点测量 (中心+四角) 并用标签区分; ② 30s/1min 档 Pst^LM 为短时估计, 标准口径 10min (可选 10min 档); ③ Pst^LM 采用低频高分辨率分支 (0.305 Hz 步进, 预热约 3.3s), 5 kHz 频谱图主分支为 4.88 Hz 分辨率; ④ 旧版本记录为旧口径判定或无 SVM/光照, 建议清空重测; ⑤ 同一灯具定期复查请填写完全相同的标签 (输入框提供历史标签下拉), 才会被趋势分析归为同一灯具; 趋势分析只用带日期的记录 —— 网页发起的测量自动带浏览器日期, 联网 (已配 WiFi) 时按键发起的测量也带日期; ⑥ 记录上限 80 条 (约 16 次 5 点巡检), 记录满后无法开始新的测量, 请先「导出 CSV」再「清空记录」; 清空会同时清除全部巡检任务 (记录清空后任务归属无意义)。</div>
   </div>
 </section>
 <script>
@@ -1130,7 +1130,7 @@ f.onsubmit=async e=>{
  b2.set('ssid',ssid.value);b2.set('pass',pass.value);b2.set('pid',pid.value);
  b2.set('dev',dev.value);b2.set('tok',tok.value);
  try{const r=await fetch('/setup',{method:'POST',body:b2});
-     m.textContent=await r.text();}
+     m.textContent=await r.text();if(!r.ok)b.disabled=false;}
  catch(err){m.textContent='已发送, 设备重启中...';}
 };
 </script></body></html>)rawliteral";
@@ -1415,7 +1415,7 @@ bool webdashBegin(void)
         req->send(200, "application/json", "{\"ok\":1}");
     });
 
-    // OneNET 云端配置: 配网页 + 配置回显 (保存后 onDisconnect 时重启生效)
+    // WiFi / OneNET 配置: 配网页 + 配置回显 (保存后 onDisconnect 时重启生效)
     server.on("/setup", HTTP_GET, [](AsyncWebServerRequest *req)
               { req->send_P(200, "text/html", SETUP_HTML); });
     server.on("/setup", HTTP_POST, [](AsyncWebServerRequest *req)
@@ -1425,11 +1425,19 @@ bool webdashBegin(void)
         String pid = postParam(req, "pid");
         String dev = postParam(req, "dev");
         String tok = postParam(req, "tok");
+#ifdef CLOUD_MQTT_HOST
         if (ssid.length() == 0 || pid.length() == 0 || dev.length() == 0 || tok.length() == 0)
         {
             req->send(400, "text/plain; charset=utf-8", "WiFi/产品ID/设备名/Token 不能为空");
             return;
         }
+#else
+        if (ssid.length() == 0)
+        {
+            req->send(400, "text/plain; charset=utf-8", "WiFi 名称不能为空");
+            return;
+        }
+#endif
         if (ssid.length() > 32 || pass.length() > 64 || pid.length() > 24 ||
             dev.length() > 24 || tok.length() > 256)
         {

@@ -3,22 +3,45 @@
 //   Flicker %    : 相对峰谷幅度 (IEEE 1789 Percent Flicker = 国标波动深度)
 //   Flicker Index: 均值以上面积/总面积 (IEEE 1789, 时域)
 //   Pst (LM)     : IEC TR 61547-1 谱估计 Pst = sqrt(Σ (m_k·H(f_k))²)
-//                  m_k = 2|X_k|/|X_DC| (相对平均光水平), H = 1/可见阈值, 加权 4.9~80 Hz
+//                  双分支多分辨率 FFT:
+//                    - 低频高分辨率分支 (625 Hz, 2048 点滑窗 3.28 s, 分辨率 0.305 Hz) 计算 0.9~80 Hz Pst^LM
+//                    - 主分支 (20 ksps, 4096 点, 分辨率 4.88 Hz) 负责前 ~3.3 s 预热兜底、SVM 与全频谱展示
 //   SVM          : IEC TR 63158 频闪可见度 SVM = (Σ (C_m/T(f_m))^3.7)^(1/3.7), 80~2000 Hz
 //                  T(f) = 2.865e-5·f^1.543 + 0.225 (50% 人群可见阈)
-//   Freq / Zone  : FFT 主频 (仅展示) + 综合判定 (v1.1: 光照量程前置否决 +
+//   Freq / Zone  : FFT 主频 (<80 Hz 由低频分支细化, 仅展示) + 综合判定 (v1.1: 光照量程前置否决 +
 //                  Pst^LM ≤ 1 + SVM ≤ 0.4; 波动深度仅展示)
 // 网页快照: 每个报告窗口填充最新波形包络/平均频谱/指标, 供 webdash 层推送
 #include <Arduino.h>
+#include <math.h>
 #include <arduinoFFT.h>
 #include "config.h"
 #include "flicker.h"
 
-// FFT 缓存
+// FFT 缓存 (主分支与低频分支分时复用 vReal/vImag)
 static float vReal[FFT_SIZE];                              // 实部 / 幅度谱
 static float vImag[FFT_SIZE];                              // 虚部
 static float specAccum[FFT_SIZE / 2 + 1];                  // 报告窗口内频谱累加
 static ArduinoFFT<float> FFT(vReal, vImag, FFT_SIZE, (float)SAMPLE_RATE_HZ);
+static ArduinoFFT<float> fftLF(vReal, vImag, LF_FFT_SIZE, LF_SAMPLE_RATE_HZ);
+
+// ---------------- 低频抽取抗混叠滤波器 (4阶 Butterworth @ 2.5 ksps) ----------------
+// 20 ksps 先经 8 点均值预抽取至 2.5 ksps, 再由 2 级双二阶 (Biquad) 滤除 >115 Hz 成分,
+// 最后 4× 抽取至 625 Hz。在 2.5 ksps 下 K=tan(π·115/2500)≈0.1455, 数值条件良好;
+// 对 625 Hz 采样下的混叠边界 (≥545 Hz) 衰减 >52 dB, 消除 100/500/1000 Hz 谐波混叠
+typedef struct {
+    double b0, b1, b2, a1, a2;
+    double z1, z2;
+} LfBiquad;
+
+static LfBiquad lfSec1 = {};
+static LfBiquad lfSec2 = {};
+static bool lfLpfInit = false;
+static bool lfPrimed = false;
+static volatile bool lfResetPending = false;
+static float lfRing[LF_FFT_SIZE];                          // 625 Hz 滑窗循环缓冲 (8 KB)
+static uint16_t lfWriteIdx = 0;
+static uint16_t lfFilled = 0;
+static uint8_t lfPostCnt = 0;
 
 // 窗口统计
 static uint16_t winMax = 0;                                // 窗口内最大值
@@ -35,6 +58,92 @@ static float lastWmax[WEB_WAVE_POINTS];
 
 // 网页快照 (flickerReport 填充)
 static FlickerSnapshot snap;
+
+static void lfCalcButterworthBiquad(LfBiquad *sec, double fc, double fs, double invQ)
+{
+    constexpr double LF_PI = 3.14159265358979323846;
+    double K = tan(LF_PI * fc / fs);
+    double K2 = K * K;
+    double norm = 1.0 / (1.0 + invQ * K + K2);
+    sec->b0 = K2 * norm;
+    sec->b1 = 2.0 * sec->b0;
+    sec->b2 = sec->b0;
+    sec->a1 = 2.0 * (K2 - 1.0) * norm;
+    sec->a2 = (1.0 - invQ * K + K2) * norm;
+    sec->z1 = 0.0;
+    sec->z2 = 0.0;
+}
+
+static void lfLpfInitCoeffs(void)
+{
+    const double fsPre = (double)SAMPLE_RATE_HZ / (double)LF_PRE_DECIM;
+    // 4阶 Butterworth 两对共轭极点: 1/Q1 = 2*cos(3π/8), 1/Q2 = 2*cos(π/8)
+    lfCalcButterworthBiquad(&lfSec1, (double)LF_LPF_FC_HZ, fsPre, 0.7653668647301795);
+    lfCalcButterworthBiquad(&lfSec2, (double)LF_LPF_FC_HZ, fsPre, 1.8477590650225735);
+    lfLpfInit = true;
+}
+
+static void lfPrimeBiquad(LfBiquad *sec, double x0)
+{
+    sec->z1 = (1.0 - sec->b0) * x0;
+    sec->z2 = (sec->b2 - sec->a2) * x0;
+}
+
+static double lfStepBiquad(LfBiquad *sec, double x)
+{
+    double y = sec->b0 * x + sec->z1;
+    sec->z1 = sec->b1 * x - sec->a1 * y + sec->z2;
+    sec->z2 = sec->b2 * x - sec->a2 * y;
+    return y;
+}
+
+static void lfApplyResetIfPending(void)
+{
+    if (!lfResetPending)
+        return;
+    lfResetPending = false;
+    lfWriteIdx = 0;
+    lfFilled = 0;
+    lfPostCnt = 0;
+    lfPrimed = false;
+    lfSec1.z1 = lfSec1.z2 = 0.0;
+    lfSec2.z1 = lfSec2.z2 = 0.0;
+}
+
+static void processLowFreqBlock(const float *samples)
+{
+    lfApplyResetIfPending();
+    if (!lfLpfInit)
+        lfLpfInitCoeffs();
+
+    uint32_t idx = 0;
+    const uint32_t preCount = FFT_SIZE / LF_PRE_DECIM;
+    for (uint32_t p = 0; p < preCount; p++)
+    {
+        float acc = 0.0f;
+        for (uint32_t m = 0; m < LF_PRE_DECIM; m++)
+            acc += samples[idx++];
+        double x = (double)acc * (1.0 / (double)LF_PRE_DECIM);
+
+        if (!lfPrimed)
+        {
+            lfPrimeBiquad(&lfSec1, x);
+            lfPrimeBiquad(&lfSec2, x);
+            lfPrimed = true;
+        }
+        double y = lfStepBiquad(&lfSec1, x);
+        y = lfStepBiquad(&lfSec2, y);
+
+        if (++lfPostCnt >= LF_POST_DECIM)
+        {
+            lfPostCnt = 0;
+            lfRing[lfWriteIdx] = (float)y;
+            lfWriteIdx = (lfWriteIdx + 1) % LF_FFT_SIZE;
+            if (lfFilled < LF_FFT_SIZE)
+                lfFilled++;
+        }
+    }
+}
 
 // ---------------- IEC 61000-4-15 人眼闪烁加权 ----------------
 // 锚点: Table 2 正弦调制 Pst=1 可见阈值 ΔV/V (%), H(f) = 1/thr(f) (m 为相对调制幅度)
@@ -69,29 +178,56 @@ static float flickerWeight(float f)
     return 0.0f;
 }
 
-// 由频谱计算 Pst^LM 谱估计 (详见 flickerReport)
-// 逐"分量簇"加权而非逐 bin: Hann 主瓣跨 ~4 bin, 单频若不在 bin 中心会泄漏到
-// 相邻 bin, 逐 bin 独立平方和会把同一分量重复计入 (50Hz=bin10.24 高估 ~30%);
-// 取主瓣 3bin 幅度和 ÷2 恢复真实分量幅度 (Hann 主瓣三bin和恒 ≈ 2|X_peak|,
-// bin 中心/偏心误差 <7%), 抛物线插值细分真实频率 (与主频搜索同式) 后单次加权
-static float pstFromSpectrum(const float *spec, float dcRef)
+// Hann 主瓣簇提取: 取 3bin 幅度和÷2 恢复真实分量幅度 (Hann 主瓣三bin和恒 ≈ 2|X_peak|,
+// bin 中心/偏心误差 <7%), 抛物线插值细分真实频率后返回
+static void hannCluster(const float *spec, uint32_t k, float binHz,
+                        float *ampOut, float *freqOut)
+{
+    float amp = (spec[k - 1] + spec[k] + spec[k + 1]) * 0.5f;
+    float den = spec[k - 1] - 2.0f * spec[k] + spec[k + 1];
+    float delta = (den < -1e-12f) ? 0.5f * (spec[k - 1] - spec[k + 1]) / den
+                                  : 0.0f;
+    if (delta > 0.5f)  delta = 0.5f;
+    if (delta < -0.5f) delta = -0.5f;
+    *ampOut = amp;
+    *freqOut = ((float)k + delta) * binHz;
+}
+
+// 由频谱计算 Pst^LM 谱估计 (主分支兜底与低频高分辨率分支共用)
+// 逐"分量簇"加权而非逐 bin: Hann 主瓣跨 ~4 bin, 避免非 bin 中心泄漏被重复计入
+static float pstFromSpectrum(const float *spec, float dcRef,
+                             uint32_t binMin, uint32_t binMax, float binHz,
+                             bool compensateLpf,
+                             float *peakFreqOut, float *peakModOut)
 {
     float s = 0.0f;
-    uint32_t k = 1;
-    while (k <= PST_BIN_MAX)
+    float bestAmp = 0.0f;
+    float bestFreq = 0.0f;
+    uint32_t k = binMin;
+    while (k <= binMax)
     {
         if (spec[k] >= spec[k - 1] && spec[k] >= spec[k + 1])   // 局部极大 → 一个分量
         {
-            float amp = (spec[k - 1] + spec[k] + spec[k + 1]) * 0.5f;
-            float den = spec[k - 1] - 2.0f * spec[k] + spec[k + 1];
-            float delta = (den < -1e-12f) ? 0.5f * (spec[k - 1] - spec[k + 1]) / den
-                                          : 0.0f;
-            if (delta > 0.5f)
-                delta = 0.5f;
-            if (delta < -0.5f)
-                delta = -0.5f;
+            float amp = 0.0f, f = 0.0f;
+            hannCluster(spec, k, binHz, &amp, &f);
             float mk = 2.0f * amp / dcRef;
-            float wk = flickerWeight(((float)k + delta) * FFT_BIN_HZ);
+            if (compensateLpf)
+            {
+                // 补偿 8 点预抽取 sinc 与 4 阶 Butterworth LPF 在 ≤80 Hz 的微小滚降
+                float r = f / LF_LPF_FC_HZ;
+                float r2 = r * r;
+                float r4 = r2 * r2;
+                float lpfComp = sqrtf(1.0f + r4 * r4);
+                float sincArg = 3.14159265f * f * (float)LF_PRE_DECIM / (float)SAMPLE_RATE_HZ;
+                float sincComp = (sincArg > 1e-4f) ? (sincArg / sinf(sincArg)) : 1.0f;
+                mk *= lpfComp * sincComp;
+            }
+            if (amp > bestAmp)
+            {
+                bestAmp = amp;
+                bestFreq = f;
+            }
+            float wk = flickerWeight(f);
             s += (mk * wk) * (mk * wk);
             k += 3;                              // 跳过本主瓣, 避免泄漏项重复计入
         }
@@ -100,6 +236,8 @@ static float pstFromSpectrum(const float *spec, float dcRef)
             k++;
         }
     }
+    if (peakFreqOut) *peakFreqOut = bestFreq;
+    if (peakModOut)  *peakModOut  = (dcRef > 0.0f) ? (2.0f * bestAmp / dcRef) : 0.0f;
     return sqrtf(s);
 }
 
@@ -121,15 +259,8 @@ static float svmFromSpectrum(const float *spec, float dcRef)
     {
         if (spec[k] >= spec[k - 1] && spec[k] >= spec[k + 1])   // 局部极大 → 一个分量
         {
-            float amp = (spec[k - 1] + spec[k] + spec[k + 1]) * 0.5f;
-            float den = spec[k - 1] - 2.0f * spec[k] + spec[k + 1];
-            float delta = (den < -1e-12f) ? 0.5f * (spec[k - 1] - spec[k + 1]) / den
-                                          : 0.0f;
-            if (delta > 0.5f)
-                delta = 0.5f;
-            if (delta < -0.5f)
-                delta = -0.5f;
-            float f = ((float)k + delta) * FFT_BIN_HZ;
+            float amp = 0.0f, f = 0.0f;
+            hannCluster(spec, k, FFT_BIN_HZ, &amp, &f);
             float x = (2.0f * amp / dcRef) / svmThreshold(f);
             if (x > 0.0f)
                 s += powf(x, 3.7f);
@@ -174,8 +305,17 @@ void flickerResetWindow(void)
         specAccum[k] = 0.0f;
 }
 
+void flickerResetLowFreq(void)
+{
+    // 只置标志, 由主循环 flickerProcessBlock/Report 执行实际清零, 避免与网页任务并发写缓冲
+    lfResetPending = true;
+}
+
 void flickerProcessBlock(const float *samples)
 {
+    // 0. 低频分支抽取 (20 ksps → 625 Hz 滑窗)
+    processLowFreqBlock(samples);
+
     // 1. 时域统计 + 波形包络降采样 (每 WAVE_SEG 点取 min/max)
     uint32_t sum = 0;
     uint16_t bMax = 0;
@@ -292,11 +432,11 @@ void flickerReport(uint32_t overflow)
             specAccum[k] *= inv;
     }
 
-    // Pst^LM (IEC TR 61547-1 谱估计): Pst = sqrt(Σ (m_i·H(f_i))²)
-    // m_i = 2·|X_i|/|X_DC| 为相对平均光水平的调制分量幅度, H 为人眼加权曲线
-    // DC 基准取窗口实测均值 (块内已 dcRemoval, FFT bin0 只剩泄漏不能作基准);
-    // Hann 窗对直流的等效幅度 |X_DC| = DC·Σw ≈ DC·N/2
-    // SVM: 同一 dcRef 同一频谱, 频段与权重不同 (80~2000 Hz, IEC TR 63158)
+    // Pst^LM (IEC TR 61547-1 谱估计) + SVM (IEC TR 63158)
+    // 双分支策略:
+    //   - SVM (80~2000 Hz): 使用主分支 (20 ksps, 4096 点, 4.88 Hz) 窗口平均频谱
+    //   - Pst^LM (0.9~80 Hz): 低频滑窗满 2048 点 (3.28 s) 后切入低频分支 (0.305 Hz 分辨率),
+    //     并在主频 <80 Hz 时顺带细化 freq; 预热前 ~3.3 s 期间使用主分支兜底
     float pst = 0.0f;
     float svm = 0.0f;
     if (winCount > 0)
@@ -305,8 +445,38 @@ void flickerReport(uint32_t overflow)
                       ((float)FFT_SIZE * 0.5f);
         if (dcRef > 0.0f)
         {
-            pst = pstFromSpectrum(specAccum, dcRef);
             svm = svmFromSpectrum(specAccum, dcRef);
+
+            lfApplyResetIfPending();
+            if (lfFilled >= LF_FFT_SIZE)
+            {
+                double lfSum = 0.0;
+                for (uint32_t i = 0; i < LF_FFT_SIZE; i++)
+                {
+                    float s = lfRing[(lfWriteIdx + i) % LF_FFT_SIZE];
+                    vReal[i] = s;
+                    vImag[i] = 0.0f;
+                    lfSum += (double)s;
+                }
+                float dcRefLF = (float)(lfSum * 0.5);
+                if (dcRefLF > 0.0f)
+                {
+                    fftLF.dcRemoval();
+                    fftLF.windowing(FFTWindow::Hann, FFTDirection::Forward);
+                    fftLF.compute(FFTDirection::Forward);
+                    fftLF.complexToMagnitude();
+                    float lfFreq = 0.0f, lfMod = 0.0f;
+                    pst = pstFromSpectrum(vReal, dcRefLF, LF_PST_BIN_MIN, LF_PST_BIN_MAX,
+                                          LF_FFT_BIN_HZ, true, &lfFreq, &lfMod);
+                    if (freq < 80.0f && lfMod > 0.001f && lfFreq > 0.0f && !isnan(lfFreq))
+                        freq = lfFreq;
+                }
+            }
+            else
+            {
+                pst = pstFromSpectrum(specAccum, dcRef, 1, PST_BIN_MAX, FFT_BIN_HZ,
+                                      false, nullptr, nullptr);
+            }
         }
     }
 
@@ -400,7 +570,10 @@ void flickerReport(uint32_t overflow)
         }
     }
     while (gPrev + 1 < (int32_t)WEB_SPEC_POINTS)      // 兜底: 末尾空组
-        snap.spec[++gPrev] = snap.spec[gPrev];
+    {
+        snap.spec[gPrev + 1] = (gPrev >= 0) ? snap.spec[gPrev] : 0.0f;
+        gPrev++;
+    }
 
     flickerResetWindow();
 }

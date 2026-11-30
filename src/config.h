@@ -10,9 +10,22 @@
 #define DMA_BUF_BYTES        (FFT_SIZE * BYTES_PER_SAMPLE)      // 每块字节: 4096 帧 × 4B = 16KB
 #define BLOCKS_PER_REPORT    5                    // 5 块 ≈ 1.024 s 输出一次
 #define FFT_BIN_HZ           ((float)SAMPLE_RATE_HZ / (float)FFT_SIZE)
-#define PST_BIN_MAX          16                   // Pst 求和上限 bin (78.1 Hz, 加权覆盖至 80 Hz)
+#define PST_BIN_MAX          16                   // Pst 宽带备用上限 bin (78.1 Hz, 低频分支预热期使用)
 #define SVM_BIN_MIN          17                   // SVM 求和下限 bin (83.0 Hz, IEC TR 63158 频段 80~2000 Hz)
 #define SVM_BIN_MAX          409                  // SVM 求和上限 bin (1997.1 Hz)
+
+// 双分支多分辨率 FFT — 低频高分辨率 Pst^LM 分支:
+// 20 ksps → 8× 均值预抽取 (2.5 ksps) → 4阶 Butterworth 抗混叠 LPF (115 Hz) → 4× 抽取 (625 Hz)
+// 2048 点滑窗 FFT (3.2768 s): 频率分辨率 0.305 Hz (主分支 4.883 Hz 的 1/16)
+#define LF_PRE_DECIM         8                    // 一级均值预抽取倍数 (4096 → 512 点/块 @ 2.5 ksps)
+#define LF_POST_DECIM        4                    // 二级抽取倍数 (512 → 128 点/块 @ 625 Hz)
+#define LF_DECIM             (LF_PRE_DECIM * LF_POST_DECIM)
+#define LF_SAMPLE_RATE_HZ    ((float)SAMPLE_RATE_HZ / (float)LF_DECIM)
+#define LF_FFT_SIZE          2048                 // 低频 FFT 点数 (2 的幂, ≤ FFT_SIZE 复用缓冲)
+#define LF_FFT_BIN_HZ        (LF_SAMPLE_RATE_HZ / (float)LF_FFT_SIZE)
+#define LF_LPF_FC_HZ         115.0f               // 抗混叠 4 阶 Butterworth 截止频率 (Hz)
+#define LF_PST_BIN_MIN       3                    // 低频 Pst 下限 bin (0.916 Hz, 避开 DC 残留泄漏)
+#define LF_PST_BIN_MAX       262                  // 低频 Pst 上限 bin (79.96 Hz, 覆盖至 80 Hz)
 
 // 综合判定前置光照检查 (v1.1): 窗口均值 ADC 码超出量程 → 光照异常, Pst/SVM 数据无效
 // 过暗: DC 基准过小噪声底虚高; 过亮: 接近 12bit 满量程 (4095) 可能削顶引入假谐波
@@ -45,7 +58,7 @@
 #define KEY_PIN_RIGHT        21                   // GPIO21 右移
 #define KEY_GND_PIN          39                   // GPIO39 常置低电平, 作按键模块公共端 (虚拟 GND)
 
-// ---------------- OneNET 云端 (v1.4, MQTT) ----------------
+// ---------------- xxxxxxxxxxxxxxxxxxxOneNET 云端 (v1.4, MQTT) ----------------
 // 连接参数 (WiFi 账号/产品 ID/设备名/Token) 不入库, 由网页 /setup 配置存 NVS,
 // 生成方法见 src/cloud_cfg.h.example
 // OneNET 暂停使用: cloud.cpp 内 MQTT 上报/补传/下行已整段注释, 保留 STA WiFi + NTP 校时;

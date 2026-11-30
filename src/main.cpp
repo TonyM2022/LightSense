@@ -95,6 +95,13 @@ void setup()
     Serial.print(" points, resolution ");
     Serial.print(FFT_BIN_HZ, 3);
     Serial.println(" Hz");
+    Serial.print("FFT-LF  : ");
+    Serial.print(LF_FFT_SIZE);
+    Serial.print(" points @ ");
+    Serial.print(LF_SAMPLE_RATE_HZ, 1);
+    Serial.print(" Hz, resolution ");
+    Serial.print(LF_FFT_BIN_HZ, 3);
+    Serial.println(" Hz");
     Serial.print("Report  : every ");
     Serial.print(BLOCKS_PER_REPORT);
     Serial.print(" blocks (");
@@ -103,6 +110,7 @@ void setup()
     Serial.println();
 
     flickerResetWindow();
+    flickerResetLowFreq();
 
     ledPwmBegin();                        // LED PWM 输出 (默认常亮, 网页可切换)
 

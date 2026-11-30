@@ -38,8 +38,11 @@ typedef struct {
     float    spec[WEB_SPEC_POINTS];   // 窗口平均频谱 (对数频带 max-pool, 4.9 Hz~5 kHz)
 } FlickerSnapshot;
 
-// 清零报告窗口 (统计数据 + 频谱累加)
+// 清零报告窗口 (统计数据 + 频谱累加; 不清除低频滑窗历史)
 void flickerResetWindow(void);
+
+// 清零低频高分辨率 FFT 滑窗与抗混叠滤波器状态 (开机或新测量开始时调用)
+void flickerResetLowFreq(void);
 
 // 处理一块 FFT_SIZE 点样本: 更新时域统计, FFT 并累加频谱
 void flickerProcessBlock(const float *samples);
