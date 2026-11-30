@@ -124,8 +124,8 @@ bool classroomPopResult(ClassroomRecord *out);
 // 记录列表 (内存缓存, 与 NVS 同步)
 const ClassroomRecord *classroomRecords(uint16_t *n);
 
-// 清空全部记录 (NVS + 内存) 与全部巡检任务 (记录清空后任务归属无意义)
-void classroomClear(void);
+// 清空全部记录 (NVS + 内存) 与全部巡检任务 (测量进行中拒绝并返回 false)
+bool classroomClear(void);
 
 // ---------------- 巡检点位名 ----------------
 const char *classroomPointCode(uint8_t code);   // CLS_PT_* → "C"/"LF"/"RF"/"LB"/"RB" ("--" for NONE)

@@ -15,6 +15,7 @@
 //   GET  /api/cloud            → 云端配置回显 + 连接状态
 //   GET  /api/wifiscan         → WiFi 异步扫描 (首次触发, 轮询取结果)
 #include <Arduino.h>
+#include <stdarg.h>
 #include <WiFi.h>
 #include <ESPAsyncWebServer.h>
 #include "config.h"
@@ -239,7 +240,7 @@ body.big .adv{font-size:17px;padding:12px 14px}
     <table class="tbl" id="clstbl"></table>
     <div class="btn2">
       <button onclick="clsCsv()">导出 CSV</button>
-      <button onclick="clsClear()">清空记录</button>
+      <button id="clsclear" onclick="clsClear()">清空记录</button>
     </div>
   </div>
   <div class="card wide">
@@ -398,7 +399,7 @@ function trAnalyze(){
   }
   // 预警条: 超标 / 恶化趋势与越限预测 / 光衰 / 稳定
   const W=[],f=trCur,last=rs[rs.length-1];
-  if(last&&(last.v===1||last.v>=2))
+  if(last&&last.v!==0&&last.v!==4)
     W.push(['w-red','最近一次测量 ('+ymd(new Date(last.tea*1000))+') 判定为「'+(VNAME[last.v]||'--')+'」, 建议现场复核']);
   if(f&&f.ok&&f.level.k!=='flat'){
     const rate=(f.perWeek>=0?'+':'')+fx(f.perWeek)+M.u+'/周';
@@ -531,9 +532,10 @@ function paintIns(){
   $('insfin').disabled=!ins.active||clsRun;
   $('insabort').disabled=!ins.active||clsRun;
   $('insroom').disabled=$('insscene').disabled=$('insins').disabled=ins.active;
-  if(ins.active||tv)                          // 进行中填入任务信息; 已结束预填教室号便于下次巡检
+  if(ins.active||tv)                          // 进行中填入任务信息; 已结束预填教室号 (不覆盖正在输入的焦点框)
   {
-    $('insroom').value=(ins.active?ins.room:(tv?tv.room:''))||'';
+    if(ins.active||document.activeElement!==$('insroom'))
+      $('insroom').value=(ins.active?ins.room:(tv?tv.room:''))||'';
     if(ins.active){
       if(ins.scene)$('insscene').value=ins.scene;
       if(ins.ins)$('insins').value=ins.ins;
@@ -634,7 +636,7 @@ function insCompare(){
   keys.sort().forEach(k=>{
     const a=ra[k],b=rb[k],pn=PTN[ptKey(+k)]||k;
     if(!a){rows+='<tr><td>'+pn+'</td><td colspan="3" class="meta">前一次无记录</td><td class="vchip '+(VCLS[b.v]||'')+'">'+(VNAME[b.v]||'--')+'</td></tr>';return;}
-    const dp=b.p-a.p,ds=(b.s||0)-(a.s||0),dva=(b.va!=null?b.va:0)-(a.va!=null?a.va:0);
+    const dp=b.p-a.p,ds=(b.s||0)-(a.s||0),dva=(a.va!=null&&b.va!=null)?(b.va-a.va):0;
     let st,sc='';
     if(a.v!==0&&b.v===0){st='整改有效 (异常 → 合规)';sc='w-grn';}
     else if(a.v===0&&b.v!==0){st='出现新异常';sc='w-red';}
@@ -698,7 +700,7 @@ function insReport(){
     Object.keys(insCmpRecs(t.id)).sort().forEach(k=>{
       const a=ra[+k],b=insRec(+k),pn=ptKey(+k)+' '+ptName(+k);
       if(!a){cmp+='<tr><td>'+pn+'</td><td colspan="3">前次未测</td><td class="c '+(VCLS[b.v]||'')+'">'+(VNAME[b.v]||'--')+'</td></tr>';return;}
-      const dp=b.p-a.p,ds=(b.s||0)-(a.s||0),dva=(b.va!=null?b.va:0)-(a.va!=null?a.va:0);
+      const dp=b.p-a.p,ds=(b.s||0)-(a.s||0),dva=(a.va!=null&&b.va!=null)?(b.va-a.va):0;
       let txt,cls='';
       if(a.v!==0&&b.v===0){txt='整改有效 (异常→合规)';cls='grn';st.fix++;}
       else if(a.v===0&&b.v!==0){txt='出现新异常';cls='red';st.nw++;}
@@ -820,6 +822,7 @@ async function clsRefresh(){
     clsList=j.records||[];
     paintClsTable();
     $('clsbtn').disabled=!!j.run;
+    $('clsclear').disabled=!!j.run;
     clsRun=!!j.run;                           // 测量状态供巡检按钮禁用 (测点测量会占用设备)
     if(!j.run)$('clspbar').style.width=(j.nwin>=(j.tot||29)?'100%':'0%');
     trRefresh();
@@ -834,13 +837,19 @@ async function clsStart(){
                         '&t='+Math.floor(Date.now()/1000),{method:'POST'});
     if(!r.ok){const j=await r.json().catch(()=>({}));throw new Error(j.err||r.status);}
     $('clsbtn').disabled=true;
+    $('clsclear').disabled=true;
     const wn={30:29,60:58,600:586}[dur]||29,dl=dur>=60?(dur/60)+' min':dur+' s';
     $('clsstat').textContent='测量中 0 / '+wn+' 窗口 (~'+dl+')...';
   }catch(e){alert(startErr(e));}
 }
 async function clsClear(){
+  if(clsRun){alert('测量进行中, 请等待当前测量结束后再清空');return;}
   if(!confirm('确定清空全部测量记录?'))return;
-  try{await fetch('/api/classroom/clear',{method:'POST'});await clsRefresh();}catch(e){alert('清空失败: '+e);}
+  try{
+    const r=await fetch('/api/classroom/clear',{method:'POST'});
+    if(!r.ok){const j=await r.json().catch(()=>({}));throw new Error(j.err||r.status);}
+    await clsRefresh();
+  }catch(e){alert('清空失败: '+e);}
 }
 function clsCsv(){
   const rows=[['#','标签','日期','时长','T+秒','主频Hz','m均值%','m峰值%','FlickerIndex','Pst均值','Pst峰值','SVM均值','SVM峰值','光照ADC','判定']];
@@ -853,7 +862,9 @@ function clsCsv(){
   URL.revokeObjectURL(a.href);
 }
 function clsUpdate(c){
-  clsRun=!!c.run;                            // 实时测量状态 → 巡检按钮禁用同步
+  const wasRun=clsRun;
+  clsRun=!!c.run;                            // 实时测量状态 → 巡检/清空按钮禁用同步
+  $('clsclear').disabled=clsRun;
   const pct=c.res?100:Math.round(100*c.win/(c.tot||29));
   $('clspbar').style.width=pct+'%';
   if(c.run){
@@ -864,6 +875,9 @@ function clsUpdate(c){
     if(c.res){
       clsRefresh();                           // 刷新记录 + 巡检汇总 (不再有独立"最近结果"卡片)
       $('clsstat').textContent='测量完成 ('+durName(c.res.w||29)+'): '+(VNAME[c.res.v]||'');
+    }else if(wasRun){
+      clsRefresh();                           // 兜底: 若完成瞬间 WS 跳过广播, 运行态结束也同步刷新
+      $('clsstat').textContent='待机 · 时长可选 30 s / 1 min / 10 min';
     }else if($('clsstat').textContent.startsWith('测量中')){
       $('clsstat').textContent='待机 · 时长可选 30 s / 1 min / 10 min';
     }
@@ -929,6 +943,8 @@ function render(d){
     if(d.sm)ins.sum=d.sm;                     // 设备端教室级汇总 (M2): 点位完成即出结论
     insViewId=d.ins.id;
     paintIns();clsSum();                      // 同步点位芯片 + 汇总 (记录在随后 clsRefresh 帧补齐)
+  }else if(ins.active){
+    ins.active=false;insRefresh();            // OLED 侧结束/中止巡检后立即同步网页端状态
   }
 }
 
@@ -1030,18 +1046,65 @@ static void onWsEvent(AsyncWebSocket *srv, AsyncWebSocketClient *client,
 }
 
 // ---------------- 启动 AP + 服务器 ----------------
-// JSON 字符串转义 (用户标签可能含 " 或 \)
+// JSON 字符串转义 (用户标签可能含 " / \ 或控制字符)
 static void jsonEscape(char *dst, size_t cap, const char *src)
 {
     size_t j = 0;
     for (size_t i = 0; src[i] != 0 && j + 6 < cap; i++)
     {
-        char c = src[i];
+        unsigned char uc = (unsigned char)src[i];
+        if (uc < 0x20)
+        {
+            dst[j++] = ' ';
+            continue;
+        }
+        char c = (char)uc;
         if (c == '"' || c == '\\')
             dst[j++] = '\\';
         dst[j++] = c;
     }
     dst[j] = 0;
+}
+
+// 安全追加格式化文本到缓冲, 截断时钳位到末尾 (防 n += vsnprintf 导致 cap - n 下溢)
+static bool appendFmt(char *buf, size_t cap, size_t *pos, const char *fmt, ...)
+{
+    if (*pos + 1 >= cap)
+        return false;
+    va_list ap;
+    va_start(ap, fmt);
+    int w = vsnprintf(buf + *pos, cap - *pos, fmt, ap);
+    va_end(ap);
+    if (w < 0)
+        return false;
+    if ((size_t)w >= cap - *pos)
+    {
+        *pos = cap - 1;
+        buf[*pos] = 0;
+        return false;
+    }
+    *pos += (size_t)w;
+    return true;
+}
+
+// 统一拼接测量记录的可选扩展字段 (SVM/光照/日期/巡检归属)
+// 注: 旧版 v0.7.1 记录无 SVM 且 vavgMean==0; v1.1+ 记录均带 vavgMean>0, 实测 SVM=0.000 也应输出
+static void formatRecExtras(char *sv, size_t cap, const ClassroomRecord &r, bool withMeta)
+{
+    size_t p = 0;
+    sv[0] = 0;
+    if (r.svmMean > 0.0f || r.vavgMean > 0)
+        appendFmt(sv, cap, &p, ",\"s\":%.3f,\"sx\":%.3f", r.svmMean, r.svmMax);
+    if (r.vavgMean > 0)
+        appendFmt(sv, cap, &p, ",\"va\":%u", (unsigned)r.vavgMean);
+    if (withMeta)
+    {
+        if (r.epoch)
+            appendFmt(sv, cap, &p, ",\"tea\":%lu", (unsigned long)r.epoch);
+        if (r.taskId)
+            appendFmt(sv, cap, &p, ",\"tid\":%u,\"pc\":%u",
+                      (unsigned)r.taskId, (unsigned)r.pointCode);
+    }
 }
 
 // UTF-8 安全截断 (最长 maxBytes 字节, 不切断多字节字符)
@@ -1202,68 +1265,45 @@ bool webdashBegin(void)
             req->send(503, "application/json", "{\"err\":\"low mem\"}");
             return;
         }
-        int n = snprintf(cb, cap,
-                         "{\"run\":%u,\"nwin\":%lu,\"tot\":%u,\"n\":%u,\"records\":[",
-                         (unsigned)classroomIsRunning(),
-                         (unsigned long)classroomWindowsDone(),
-                         (unsigned)classroomWindowsTarget(), (unsigned)nR);
-        for (uint16_t i = 0; i < nR && n < (int)cap - 640; i++)
+        size_t n = 0;
+        appendFmt(cb, cap, &n,
+                  "{\"run\":%u,\"nwin\":%lu,\"tot\":%u,\"n\":%u,\"records\":[",
+                  (unsigned)classroomIsRunning(),
+                  (unsigned long)classroomWindowsDone(),
+                  (unsigned)classroomWindowsTarget(), (unsigned)nR);
+        for (uint16_t i = 0; i < nR && n + 640 < cap; i++)
         {
-            char lb[80];
+            char lb[80], sv[88];
             jsonEscape(lb, sizeof(lb), rs[i].label);
-            char sv[88];
-            sv[0] = 0;
-            if (rs[i].svmMean > 0.0f)    // 旧版本记录 svmMean==0 → 不输出 s/sx, 前端显示 --
-                snprintf(sv, sizeof(sv), ",\"s\":%.3f,\"sx\":%.3f", rs[i].svmMean, rs[i].svmMax);
-            if (rs[i].vavgMean > 0)      // v1.0 及以前记录无光照 → 不输出 va, 前端显示 --
-                snprintf(sv + strlen(sv), sizeof(sv) - strlen(sv), ",\"va\":%u",
-                         (unsigned)rs[i].vavgMean);
-            if (rs[i].epoch)             // 无真实日期 (旧记录/未校时) → 不输出 tea, 前端排除在趋势外
-                snprintf(sv + strlen(sv), sizeof(sv) - strlen(sv), ",\"tea\":%lu",
-                         (unsigned long)rs[i].epoch);
-            if (rs[i].taskId)            // 巡检测量 → 输出归属任务号 + 点位码 (前端按任务聚合成教室结论)
-                snprintf(sv + strlen(sv), sizeof(sv) - strlen(sv), ",\"tid\":%u,\"pc\":%u",
-                         (unsigned)rs[i].taskId, (unsigned)rs[i].pointCode);
-            n += snprintf(cb + n, cap - n,
-                          "%s{\"i\":%u,\"lb\":\"%s\",\"ts\":%lu,\"w\":%u,\"m\":%.2f,\"mx\":%.2f,"
-                          "\"fi\":%.3f,\"p\":%.3f,\"px\":%.3f,\"f\":%.2f,\"v\":%u%s}",
-                          (i ? "," : ""), (unsigned)i, lb,
-                          (unsigned long)rs[i].ts, (unsigned)rs[i].windows,
-                          rs[i].mMean, rs[i].mMax,
-                          rs[i].fi, rs[i].pstMean, rs[i].pstMax, rs[i].freq,
-                          (unsigned)rs[i].verdict, sv);
+            formatRecExtras(sv, sizeof(sv), rs[i], true);
+            appendFmt(cb, cap, &n,
+                      "%s{\"i\":%u,\"lb\":\"%s\",\"ts\":%lu,\"w\":%u,\"m\":%.2f,\"mx\":%.2f,"
+                      "\"fi\":%.3f,\"p\":%.3f,\"px\":%.3f,\"f\":%.2f,\"v\":%u%s}",
+                      (i ? "," : ""), (unsigned)i, lb,
+                      (unsigned long)rs[i].ts, (unsigned)rs[i].windows,
+                      rs[i].mMean, rs[i].mMax,
+                      rs[i].fi, rs[i].pstMean, rs[i].pstMax, rs[i].freq,
+                      (unsigned)rs[i].verdict, sv);
         }
-        n += snprintf(cb + n, cap - n, "],\"latest\":");
+        appendFmt(cb, cap, &n, "],\"latest\":");
         if (nR > 0)
         {
-            const ClassroomRecord *L = &rs[nR - 1];
-            char lb[80];
-            jsonEscape(lb, sizeof(lb), L->label);
-            char sv[88];
-            sv[0] = 0;
-            if (L->svmMean > 0.0f)
-                snprintf(sv, sizeof(sv), ",\"s\":%.3f,\"sx\":%.3f", L->svmMean, L->svmMax);
-            if (L->vavgMean > 0)
-                snprintf(sv + strlen(sv), sizeof(sv) - strlen(sv), ",\"va\":%u",
-                         (unsigned)L->vavgMean);
-            if (L->epoch)
-                snprintf(sv + strlen(sv), sizeof(sv) - strlen(sv), ",\"tea\":%lu",
-                         (unsigned long)L->epoch);
-            if (L->taskId)
-                snprintf(sv + strlen(sv), sizeof(sv) - strlen(sv), ",\"tid\":%u,\"pc\":%u",
-                         (unsigned)L->taskId, (unsigned)L->pointCode);
-            n += snprintf(cb + n, cap - n,
-                          "{\"lb\":\"%s\",\"m\":%.2f,\"mmax\":%.2f,\"fi\":%.3f,"
-                          "\"pst\":%.3f,\"pstmax\":%.3f,\"freq\":%.2f,\"v\":%u,\"ts\":%lu,\"w\":%u%s}",
-                          lb, L->mMean, L->mMax, L->fi, L->pstMean, L->pstMax,
-                          L->freq, (unsigned)L->verdict, (unsigned long)L->ts,
-                          (unsigned)L->windows, sv);
+            const ClassroomRecord &L = rs[nR - 1];
+            char lb[80], sv[88];
+            jsonEscape(lb, sizeof(lb), L.label);
+            formatRecExtras(sv, sizeof(sv), L, true);
+            appendFmt(cb, cap, &n,
+                      "{\"lb\":\"%s\",\"m\":%.2f,\"mmax\":%.2f,\"fi\":%.3f,"
+                      "\"pst\":%.3f,\"pstmax\":%.3f,\"freq\":%.2f,\"v\":%u,\"ts\":%lu,\"w\":%u%s}",
+                      lb, L.mMean, L.mMax, L.fi, L.pstMean, L.pstMax,
+                      L.freq, (unsigned)L.verdict, (unsigned long)L.ts,
+                      (unsigned)L.windows, sv);
         }
         else
         {
-            n += snprintf(cb + n, cap - n, "null");
+            appendFmt(cb, cap, &n, "null");
         }
-        snprintf(cb + n, cap - n, "}");
+        appendFmt(cb, cap, &n, "}");
         req->send(200, "application/json", cb);   // send() 同步拷贝内容到响应对象, 拷贝后即可释放
         free(cb);
     });
@@ -1316,20 +1356,20 @@ bool webdashBegin(void)
         const InspectionTask *t = classroomInspectTask();
         uint16_t nt = 0;
         const InspectionTask *ts = classroomTasks(&nt);
-        int n = snprintf(ib, sizeof(ib), "{\"active\":%u",
-                         (unsigned)classroomInspectActive());
+        size_t n = 0;
+        appendFmt(ib, sizeof(ib), &n, "{\"active\":%u", (unsigned)classroomInspectActive());
         if (t)
         {
             char rb[80], sb[56], nb[56];
             jsonEscape(rb, sizeof(rb), t->room);
             jsonEscape(sb, sizeof(sb), t->scene);
             jsonEscape(nb, sizeof(nb), t->inspector);
-            n += snprintf(ib + n, sizeof(ib) - n,
-                          ",\"id\":%u,\"room\":\"%s\",\"scene\":\"%s\",\"ins\":\"%s\","
-                          "\"epoch\":%lu,\"status\":%u,\"mask\":%u,\"done\":%u,\"next\":%u",
-                          (unsigned)t->id, rb, sb, nb, (unsigned long)t->epoch,
-                          (unsigned)t->status, (unsigned)t->mask,
-                          (unsigned)t->pointsCount, (unsigned)classroomInspectNextPoint());
+            appendFmt(ib, sizeof(ib), &n,
+                      ",\"id\":%u,\"room\":\"%s\",\"scene\":\"%s\",\"ins\":\"%s\","
+                      "\"epoch\":%lu,\"status\":%u,\"mask\":%u,\"done\":%u,\"next\":%u",
+                      (unsigned)t->id, rb, sb, nb, (unsigned long)t->epoch,
+                      (unsigned)t->status, (unsigned)t->mask,
+                      (unsigned)t->pointsCount, (unsigned)classroomInspectNextPoint());
         }
         // 教室级汇总 (M2): 进行中任务优先, 否则最近一次任务; 设备端判定 + 建议位掩码
         uint16_t smId = t ? t->id : (nt ? ts[nt - 1].id : 0);
@@ -1340,21 +1380,21 @@ bool webdashBegin(void)
             classroomSummarize(smId, &sm);
             jsonSummary(sumBuf, sizeof(sumBuf), sm);
         }
-        n += snprintf(ib + n, sizeof(ib) - n, ",\"sum\":%s,\"tasks\":[", sumBuf);
-        for (uint16_t i = 0; i < nt && n < (int)sizeof(ib) - 160; i++)
+        appendFmt(ib, sizeof(ib), &n, ",\"sum\":%s,\"tasks\":[", sumBuf);
+        for (uint16_t i = 0; i < nt && n + 260 < sizeof(ib); i++)
         {
             char rb[80], sb[56], nb[56];
             jsonEscape(rb, sizeof(rb), ts[i].room);
             jsonEscape(sb, sizeof(sb), ts[i].scene);
             jsonEscape(nb, sizeof(nb), ts[i].inspector);
-            n += snprintf(ib + n, sizeof(ib) - n,
-                          "%s{\"id\":%u,\"room\":\"%s\",\"scene\":\"%s\",\"ins\":\"%s\",\"status\":%u,"
-                          "\"mask\":%u,\"done\":%u,\"epoch\":%lu}",
-                          (i ? "," : ""), (unsigned)ts[i].id, rb, sb, nb,
-                          (unsigned)ts[i].status, (unsigned)ts[i].mask,
-                          (unsigned)ts[i].pointsCount, (unsigned long)ts[i].epoch);
+            appendFmt(ib, sizeof(ib), &n,
+                      "%s{\"id\":%u,\"room\":\"%s\",\"scene\":\"%s\",\"ins\":\"%s\",\"status\":%u,"
+                      "\"mask\":%u,\"done\":%u,\"epoch\":%lu}",
+                      (i ? "," : ""), (unsigned)ts[i].id, rb, sb, nb,
+                      (unsigned)ts[i].status, (unsigned)ts[i].mask,
+                      (unsigned)ts[i].pointsCount, (unsigned long)ts[i].epoch);
         }
-        n += snprintf(ib + n, sizeof(ib) - n, "]}");
+        appendFmt(ib, sizeof(ib), &n, "]}");
         req->send(200, "application/json", ib);
     });
 
@@ -1407,10 +1447,14 @@ bool webdashBegin(void)
         req->send(200, "application/json", "{\"ok\":1}");
     });
 
-    // 教室测量: 清空全部记录 (同时清云端同步位图, 记录索引重新从 0 对应)
+    // 教室测量: 清空全部记录 (同时清云端同步位图, 记录索引重新从 0 对应; 测量进行中拒绝)
     server.on("/api/classroom/clear", HTTP_POST, [](AsyncWebServerRequest *req)
     {
-        classroomClear();
+        if (!classroomClear())
+        {
+            req->send(409, "application/json", "{\"err\":\"measuring\"}");
+            return;
+        }
         cloudResetSync();
         req->send(200, "application/json", "{\"ok\":1}");
     });
@@ -1516,87 +1560,79 @@ static size_t buildJson(const FlickerSnapshot *s)
                                       "EXEMPT", "FAIL-SVM", "DARK", "BRIGHT"};
     const char *zone = zoneNames[s->zone];
 
-    int n = snprintf(jsonBuf, sizeof(jsonBuf),
-                     "{\"seq\":%lu,\"samples\":%lu,\"ovf\":%lu,"
-                     "\"vmax\":%u,\"vmin\":%u,\"vavg\":%.1f,"
-                     "\"flk\":%.2f,\"fi\":%.3f,\"pst\":%.3f,"
-                     "\"svm\":%.3f,\"freq\":%.2f,"
-                     "\"zcode\":%u,\"zone\":\"%s\","
-                     "\"wmin\":[",
-                     (unsigned long)s->seq, (unsigned long)s->samples,
-                     (unsigned long)s->overflow,
-                     (unsigned)s->vmax, (unsigned)s->vmin, s->vavg,
-                     s->flickerPercent, s->flickerIndex, s->pstLM, s->svm,
-                     s->freqHz,
-                     (unsigned)s->zone, zone);
+    size_t n = 0;
+    bool ok = appendFmt(jsonBuf, sizeof(jsonBuf), &n,
+                        "{\"seq\":%lu,\"samples\":%lu,\"ovf\":%lu,"
+                        "\"vmax\":%u,\"vmin\":%u,\"vavg\":%.1f,"
+                        "\"flk\":%.2f,\"fi\":%.3f,\"pst\":%.3f,"
+                        "\"svm\":%.3f,\"freq\":%.2f,"
+                        "\"zcode\":%u,\"zone\":\"%s\","
+                        "\"wmin\":[",
+                        (unsigned long)s->seq, (unsigned long)s->samples,
+                        (unsigned long)s->overflow,
+                        (unsigned)s->vmax, (unsigned)s->vmin, s->vavg,
+                        s->flickerPercent, s->flickerIndex, s->pstLM, s->svm,
+                        s->freqHz,
+                        (unsigned)s->zone, zone);
 
-    for (int i = 0; i < WEB_WAVE_POINTS && n < (int)sizeof(jsonBuf) - 16; i++)
-        n += snprintf(jsonBuf + n, sizeof(jsonBuf) - n, "%.0f,", s->wmin[i]);
-    if (n > 0 && jsonBuf[n - 1] == ',') n--;
+    for (int i = 0; ok && i < WEB_WAVE_POINTS; i++)
+        ok = appendFmt(jsonBuf, sizeof(jsonBuf), &n, "%s%.0f", (i ? "," : ""), s->wmin[i]);
 
-    n += snprintf(jsonBuf + n, sizeof(jsonBuf) - n, "],\"wmax\":[");
-    for (int i = 0; i < WEB_WAVE_POINTS && n < (int)sizeof(jsonBuf) - 16; i++)
-        n += snprintf(jsonBuf + n, sizeof(jsonBuf) - n, "%.0f,", s->wmax[i]);
-    if (n > 0 && jsonBuf[n - 1] == ',') n--;
+    ok = ok && appendFmt(jsonBuf, sizeof(jsonBuf), &n, "],\"wmax\":[");
+    for (int i = 0; ok && i < WEB_WAVE_POINTS; i++)
+        ok = appendFmt(jsonBuf, sizeof(jsonBuf), &n, "%s%.0f", (i ? "," : ""), s->wmax[i]);
 
-    n += snprintf(jsonBuf + n, sizeof(jsonBuf) - n, "],\"spec\":[");
-    for (int i = 0; i < WEB_SPEC_POINTS && n < (int)sizeof(jsonBuf) - 16; i++)
-        n += snprintf(jsonBuf + n, sizeof(jsonBuf) - n, "%.0f,", s->spec[i]);
-    if (n > 0 && jsonBuf[n - 1] == ',') n--;
+    ok = ok && appendFmt(jsonBuf, sizeof(jsonBuf), &n, "],\"spec\":[");
+    for (int i = 0; ok && i < WEB_SPEC_POINTS; i++)
+        ok = appendFmt(jsonBuf, sizeof(jsonBuf), &n, "%s%.0f", (i ? "," : ""), s->spec[i]);
 
     // 教室测量状态 (+ 刚完成的测量结果)
-    n += snprintf(jsonBuf + n, sizeof(jsonBuf) - n,
-                  "],\"cls\":{\"run\":%u,\"win\":%lu,\"tot\":%u,\"m\":%.2f,\"freq\":%.2f",
-                  (unsigned)classroomIsRunning(),
-                  (unsigned long)classroomWindowsDone(),
-                  (unsigned)classroomWindowsTarget(), s->flickerPercent, s->freqHz);
+    ok = ok && appendFmt(jsonBuf, sizeof(jsonBuf), &n,
+                         "],\"cls\":{\"run\":%u,\"win\":%lu,\"tot\":%u,\"m\":%.2f,\"freq\":%.2f",
+                         (unsigned)classroomIsRunning(),
+                         (unsigned long)classroomWindowsDone(),
+                         (unsigned)classroomWindowsTarget(), s->flickerPercent, s->freqHz);
     ClassroomRecord cr;
-    if (classroomPopResult(&cr))
+    if (ok && classroomPopResult(&cr))
     {
-        char lb[80];
+        char lb[80], sv[56];
         jsonEscape(lb, sizeof(lb), cr.label);
-        char sv[56];
-        sv[0] = 0;
-        if (cr.svmMean > 0.0f)
-            snprintf(sv, sizeof(sv), ",\"s\":%.3f,\"sx\":%.3f", cr.svmMean, cr.svmMax);
-        if (cr.vavgMean > 0)
-            snprintf(sv + strlen(sv), sizeof(sv) - strlen(sv), ",\"va\":%u",
-                     (unsigned)cr.vavgMean);
-        n += snprintf(jsonBuf + n, sizeof(jsonBuf) - n,
-                      ",\"res\":{\"lb\":\"%s\",\"m\":%.2f,\"mx\":%.2f,\"fi\":%.3f,"
-                      "\"p\":%.3f,\"px\":%.3f,\"f\":%.2f,\"v\":%u,\"ts\":%lu,\"w\":%u%s}",
-                      lb, cr.mMean, cr.mMax, cr.fi, cr.pstMean, cr.pstMax,
-                      cr.freq, (unsigned)cr.verdict, (unsigned long)cr.ts,
-                      (unsigned)cr.windows, sv);
+        formatRecExtras(sv, sizeof(sv), cr, false);
+        ok = appendFmt(jsonBuf, sizeof(jsonBuf), &n,
+                       ",\"res\":{\"lb\":\"%s\",\"m\":%.2f,\"mx\":%.2f,\"fi\":%.3f,"
+                       "\"p\":%.3f,\"px\":%.3f,\"f\":%.2f,\"v\":%u,\"ts\":%lu,\"w\":%u%s}",
+                       lb, cr.mMean, cr.mMax, cr.fi, cr.pstMean, cr.pstMax,
+                       cr.freq, (unsigned)cr.verdict, (unsigned long)cr.ts,
+                       (unsigned)cr.windows, sv);
     }
 
     // 巡检任务 (v1.6): 当前任务号/教室/已完成点位掩码/待测点位 → 网页巡检区实时更新
     const InspectionTask *it = classroomInspectTask();
-    if (it)
+    if (ok && it)
     {
         char rb[64];
         jsonEscape(rb, sizeof(rb), it->room);
-        n += snprintf(jsonBuf + n, sizeof(jsonBuf) - n,
-                      ",\"ins\":{\"id\":%u,\"room\":\"%s\",\"mask\":%u,\"done\":%u,\"next\":%u}",
-                      (unsigned)it->id, rb, (unsigned)it->mask,
-                      (unsigned)it->pointsCount, (unsigned)classroomInspectNextPoint());
+        ok = appendFmt(jsonBuf, sizeof(jsonBuf), &n,
+                       ",\"ins\":{\"id\":%u,\"room\":\"%s\",\"mask\":%u,\"done\":%u,\"next\":%u}",
+                       (unsigned)it->id, rb, (unsigned)it->mask,
+                       (unsigned)it->pointsCount, (unsigned)classroomInspectNextPoint());
 
         // 教室级汇总 (M2): 点位完成瞬间即可更新结论/建议, 不必等 /api/inspect 刷新
         ClassroomSummary sm;
         classroomSummarize(it->id, &sm);
-        if (sm.points > 0)
+        if (ok && sm.points > 0)
         {
             char sb[192];
             jsonSummary(sb, sizeof(sb), sm);
-            n += snprintf(jsonBuf + n, sizeof(jsonBuf) - n, ",\"sm\":%s", sb);
+            ok = appendFmt(jsonBuf, sizeof(jsonBuf), &n, ",\"sm\":%s", sb);
         }
     }
 
     // LED 当前模式 (v1.3: 按键切换后网页 LED 页按钮高亮同步) + 云端状态 (v1.4)
-    n += snprintf(jsonBuf + n, sizeof(jsonBuf) - n, ",\"led\":%u,\"cloud\":\"%s\"}}",
-                  (unsigned)ledPwmGetMode(), cloudStateName());
+    ok = ok && appendFmt(jsonBuf, sizeof(jsonBuf), &n, ",\"led\":%u,\"cloud\":\"%s\"}}",
+                         (unsigned)ledPwmGetMode(), cloudStateName());
 
-    return (n > 0 && n < (int)sizeof(jsonBuf)) ? (size_t)n : 0;
+    return ok ? n : 0;
 }
 
 // ---------------- 广播 ----------------

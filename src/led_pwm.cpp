@@ -39,14 +39,15 @@ void ledPwmSetMode(uint8_t idx)
 
     if (MODES[idx].freq == 0)
     {
-        // 恒定电平: 脱离 LEDC, const 输出高 (常亮), off 输出低 (常灭)
+        // 恒定电平: 脱离 LEDC 并显式置输出模式, const 高 (常亮), off 低 (常灭)
         ledcDetachPin(LED_PIN);
+        pinMode(LED_PIN, OUTPUT);
         digitalWrite(LED_PIN, (strcmp(MODES[idx].param, "off") == 0) ? LOW : HIGH);
     }
     else
     {
-        ledcAttachPin(LED_PIN, LED_PWM_CHANNEL);
         ledcSetup(LED_PWM_CHANNEL, (double)MODES[idx].freq, LED_PWM_RESOLUTION);
+        ledcAttachPin(LED_PIN, LED_PWM_CHANNEL);
         ledcWrite(LED_PWM_CHANNEL, (1 << LED_PWM_RESOLUTION) / 2);   // 50%
     }
 

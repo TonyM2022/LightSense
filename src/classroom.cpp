@@ -305,9 +305,11 @@ bool classroomOnWindow(const FlickerSnapshot *s)
     r.pointCode = runPointCode;
     r.verdict = flickerVerdict(r.pstMean, r.svmMean, (float)r.vavgMean);
 
-    recs[recCount++] = r;
-    nvsSaveRecord(recCount - 1);
-    cloudPushRecord(&recs[recCount - 1], recCount - 1);   // 云端: 入待同步队列 (未配置时忽略)
+    uint16_t idx = recCount;
+    recs[idx] = r;
+    recCount = idx + 1;
+    nvsSaveRecord(idx);
+    cloudPushRecord(&recs[idx], idx);             // 云端: 入待同步队列 (未配置时忽略)
 
     // 巡检: 记录该点位已完成 (掩码置位 + 计数刷新 + 落盘), 供 OLED/网页推进到下一点位
     if (runTaskId && runPointCode >= CLS_PT_C && runPointCode <= CLS_PT_RB)
@@ -377,8 +379,10 @@ const ClassroomRecord *classroomRecords(uint16_t *n)
     return recs;
 }
 
-void classroomClear(void)
+bool classroomClear(void)
 {
+    if (running)
+        return false;
     recCount = 0;
     autoIndex = 0;
     prefs.clear();
@@ -391,6 +395,7 @@ void classroomClear(void)
     inspCur = -1;
     prefsInsp.clear();
     Serial.println("Classroom: all records + inspection tasks cleared");
+    return true;
 }
 
 // ---------------- 巡检点位名 ----------------

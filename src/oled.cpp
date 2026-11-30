@@ -465,7 +465,9 @@ static void drawClassroomPage(const FlickerSnapshot *snap)
         u8g2.drawUTF8(125 - rw, 23, rem);
 
         snprintf(buf, sizeof(buf), "%s", classroomLabel());
-        fitUTF8(buf, (uint16_t)(118 - rw));
+        int maxW = 118 - rw;
+        if (maxW < 12) maxW = 12;
+        fitUTF8(buf, (uint16_t)maxW);
         u8g2.drawUTF8(3, 23, buf);
 
         // 2. 进度条 (x=3..124, y=27..34)
