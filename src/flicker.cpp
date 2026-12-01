@@ -13,6 +13,7 @@
 // 网页快照: 每个报告窗口填充最新波形包络/平均频谱/指标, 供 webdash 层推送
 #include <Arduino.h>
 #include <math.h>
+#include <Preferences.h>
 #include <arduinoFFT.h>
 #include "config.h"
 #include "flicker.h"
@@ -58,6 +59,12 @@ static float lastWmax[WEB_WAVE_POINTS];
 
 // 网页快照 (flickerReport 填充)
 static FlickerSnapshot snap;
+
+// 参考照度线性标定 (NVS) 与自然光背景直流基线
+static Preferences calPrefs;
+static float calSlope = LUX_CAL_DEFAULT_SLOPE;
+static float calOffset = LUX_CAL_DEFAULT_OFFSET;
+static volatile float bgDcAdc = 0.0f;
 
 static void lfCalcButterworthBiquad(LfBiquad *sec, double fc, double fs, double invQ)
 {
@@ -148,7 +155,7 @@ static void processLowFreqBlock(const float *samples)
 // ---------------- IEC 61000-4-15 人眼闪烁加权 ----------------
 // 锚点: Table 2 正弦调制 Pst=1 可见阈值 ΔV/V (%), H(f) = 1/thr(f) (m 为相对调制幅度)
 // → 8.8Hz 处 thr=0.25%, H=400: 单独 0.25% 正弦调制贡献 Pst=1 (标定点)
-// >35 Hz: 阈值按闪烁仪 35Hz 二阶低通滚降外推 (thr ∝ f²), >80 Hz 人眼不响应 (权重 0)
+// >35 Hz: 阈值按 IEC 61000-4-15 闪烁仪 35 Hz 六阶 Butterworth 低通滚降外推至 80 Hz, >80 Hz 权重 0
 static float flickerWeight(float f)
 {
     const float thrF[] = {1.0f, 2.0f, 4.0f, 6.0f, 8.8f, 10.0f,
@@ -161,8 +168,14 @@ static float flickerWeight(float f)
     if (f < thrF[0]) f = thrF[0];
     if (f > 80.0f) return 0.0f;            // >80 Hz: 超出人眼闪烁融合范围
 
-    if (f > thrF[NPTS - 1])                // 35~80 Hz: thr ∝ f² (二阶低通滚降)
-        return 100.0f / (thr35 * (f / thrF[NPTS - 1]) * (f / thrF[NPTS - 1]));
+    if (f > thrF[NPTS - 1])                // 35~80 Hz: 6 阶 Butterworth 滚降 (连续锚定 35 Hz)
+    {
+        float r = f / thrF[NPTS - 1];
+        float r2 = r * r;
+        float r6 = r2 * r2 * r2;
+        float ratio = sqrtf(0.5f * (1.0f + r6 * r6));
+        return 100.0f / (thr35 * ratio);
+    }
 
     for (uint8_t i = 0; i < NPTS - 1; i++)
     {
@@ -396,7 +409,11 @@ void flickerReport(uint32_t overflow)
     {
         uint32_t kMax = 1;
         float mMax = specAccum[1];
-        for (uint32_t k = 2; k < FFT_SIZE / 2; k++)
+        // 主频搜索限定在 5.2 kHz 内 (与 5 kHz 显示频带对齐, 避免 5.5~10 kHz 驱动高频混叠抢占主频)
+        uint32_t kSearchMax = (uint32_t)(5200.0f / FFT_BIN_HZ);
+        if (kSearchMax >= FFT_SIZE / 2)
+            kSearchMax = FFT_SIZE / 2 - 1;
+        for (uint32_t k = 2; k <= kSearchMax; k++)
         {
             if (specAccum[k] > mMax)
             {
@@ -515,10 +532,32 @@ void flickerReport(uint32_t overflow)
     // 综合判定: 光照量程前置否决 + Pst^LM ≤ 1 + SVM ≤ 0.4 (v1.1, 与教室测量口径一致)
     snap.vavg = (float)winSum / (float)winCount;
     snap.zone = flickerVerdict(pst, svm, snap.vavg);
+    snap.luxEst = flickerAdcToLux(snap.vavg);
+    float bg = bgDcAdc;
+    snap.bgDcAdc = bg;
+    if (bg > 10.0f && snap.vavg > bg + 50.0f)
+    {
+        snap.bgRatioPct = 100.0f * bg / snap.vavg;
+        float kDc = snap.vavg / (snap.vavg - bg);
+        snap.pstDeBg = pst * kDc;
+        snap.svmDeBg = svm * kDc;
+    }
+    else
+    {
+        snap.bgRatioPct = (bg > 10.0f && snap.vavg > 1.0f) ? 100.0f : 0.0f;
+        snap.pstDeBg = 0.0f;
+        snap.svmDeBg = 0.0f;
+    }
     static const char *const zoneStr[] = {"PASS", "FAIL-M", "FAIL-PST", "FAIL-BOTH",
                                           "EXEMPT", "FAIL-SVM", "TOO-DARK", "TOO-BRIGHT"};
     Serial.print("Zone     : Light+Pst+SVM ");
     Serial.println(zoneStr[snap.zone]);
+    if (snap.luxEst >= 0.0f)
+    {
+        Serial.print("LuxEst   : ~");
+        Serial.print(snap.luxEst, 0);
+        Serial.println(" lx");
+    }
 
     if (overflow > 0)
     {
@@ -581,4 +620,74 @@ void flickerReport(uint32_t overflow)
 const FlickerSnapshot *flickerSnapshot(void)
 {
     return &snap;
+}
+
+void flickerCalBegin(void)
+{
+    calPrefs.begin("cal", false);
+    calSlope = calPrefs.getFloat("slope", LUX_CAL_DEFAULT_SLOPE);
+    calOffset = calPrefs.getFloat("offset", LUX_CAL_DEFAULT_OFFSET);
+    calPrefs.end();
+    if (!isfinite(calSlope) || calSlope <= 0.0f)
+    {
+        calSlope = 0.0f;
+        calOffset = 0.0f;
+    }
+    if (!isfinite(calOffset))
+        calOffset = 0.0f;
+    if (calSlope > 0.0f)
+        Serial.printf("LuxCal  : slope=%.5f offset=%.2f\n", calSlope, calOffset);
+}
+
+bool flickerCalSet(float slope, float offset)
+{
+    if (!isfinite(slope) || !isfinite(offset))
+        return false;
+    if (slope <= 0.0f)
+    {
+        calSlope = 0.0f;
+        calOffset = 0.0f;
+    }
+    else
+    {
+        calSlope = slope;
+        calOffset = offset;
+    }
+    calPrefs.begin("cal", false);
+    calPrefs.putFloat("slope", calSlope);
+    calPrefs.putFloat("offset", calOffset);
+    calPrefs.end();
+    Serial.printf("LuxCal  : saved slope=%.5f offset=%.2f\n", calSlope, calOffset);
+    return true;
+}
+
+void flickerCalGet(float *slope, float *offset)
+{
+    if (slope) *slope = calSlope;
+    if (offset) *offset = calOffset;
+}
+
+float flickerAdcToLux(float adc)
+{
+    if (calSlope <= 0.0f)
+        return -1.0f;
+    float lx = calSlope * adc + calOffset;
+    return (lx < 0.0f) ? 0.0f : lx;
+}
+
+void flickerBgCaptureFromLast(void)
+{
+    bgDcAdc = (snap.samples > 0 && snap.vavg > 0.0f) ? snap.vavg : 0.0f;
+    Serial.printf("BgLight : captured %.1f ADC\n", (float)bgDcAdc);
+}
+
+void flickerBgClear(void)
+{
+    bgDcAdc = 0.0f;
+    Serial.println("BgLight : cleared");
+}
+
+float flickerBgGet(void)
+{
+    return bgDcAdc;
 }

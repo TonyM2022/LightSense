@@ -33,6 +33,11 @@ typedef struct {
     float    svm;                  // SVM 频闪可见度 (IEC TR 63158, 80~2000 Hz, 1s 窗值)
     float    freqHz;               // FFT 主频 Hz
     uint8_t  zone;                 // FV_* 综合判定码
+    float    luxEst;               // 参考照度 lx (<0 表示未标定)
+    float    bgDcAdc;              // 关灯采集的环境背景直流 ADC 码 (0=未启用)
+    float    bgRatioPct;           // 背景直流占当前总光强比例 %
+    float    pstDeBg;              // 扣除纯直流背景后的灯具等效 Pst^LM 估算值
+    float    svmDeBg;              // 扣除纯直流背景后的灯具等效 SVM 估算值
     float    wmin[WEB_WAVE_POINTS];   // 末块波形包络: 每段最小值
     float    wmax[WEB_WAVE_POINTS];   // 末块波形包络: 每段最大值
     float    spec[WEB_SPEC_POINTS];   // 窗口平均频谱 (对数频带 max-pool, 4.9 Hz~5 kHz)
@@ -53,3 +58,14 @@ void flickerReport(uint32_t overflow);
 
 // 获取最新快照指针 (由 flickerReport 填充, 主循环在报告后交给网页层广播)
 const FlickerSnapshot *flickerSnapshot(void);
+
+// 参考照度线性标定 (NVS namespace "cal"): lux = slope * ADC + offset (slope <= 0 清除标定)
+void flickerCalBegin(void);
+bool flickerCalSet(float slope, float offset);
+void flickerCalGet(float *slope, float *offset);
+float flickerAdcToLux(float adc);
+
+// 环境自然光基线 (检测白天直流光稀释导致的“假合格”)
+void flickerBgCaptureFromLast(void);
+void flickerBgClear(void);
+float flickerBgGet(void);

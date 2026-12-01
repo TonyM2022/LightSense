@@ -32,6 +32,12 @@
 #define ADC_DARK_LIMIT       400                  // 窗口均值 < 400 判光线过暗
 #define ADC_BRIGHT_LIMIT     3000                 // 窗口均值 > 3000 判光线太亮
 
+// 近似参考照度线性标定与自然光 DC 稀释自检 (v1.7)
+// lux = slope * ADC + offset (slope <= 0 表示未标定, 仅显示 ADC 码)
+#define LUX_CAL_DEFAULT_SLOPE  0.0f
+#define LUX_CAL_DEFAULT_OFFSET 0.0f
+#define BG_DILUTION_WARN_PCT   30.0f              // 背景直流占总光强 >=30% 时提示白天假合格风险
+
 // ---------------- WiFi 网页仪表 ----------------
 #define WIFI_AP_SSID         "LightSense"         // AP 热点名
 #define WIFI_AP_PASS         "lightsense"         // AP 密码 (至少 8 位)

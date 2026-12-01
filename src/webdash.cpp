@@ -17,12 +17,15 @@
 #include <Arduino.h>
 #include <stdarg.h>
 #include <WiFi.h>
+#include <Update.h>
 #include <ESPAsyncWebServer.h>
 #include "config.h"
+#include "adc_dma.h"
 #include "led_pwm.h"
 #include "flicker.h"
 #include "classroom.h"
 #include "cloud.h"
+#include "oled.h"
 #include "webdash.h"
 
 static AsyncWebServer server(80);
@@ -141,12 +144,19 @@ body.big .adv{font-size:17px;padding:12px 14px}
 <div class="card wide"><div class="label">时域波形 (末块包络, 204.8 ms, ADC 码)</div><canvas id="wave"></canvas></div>
 <div class="card wide"><div class="label">频谱 (窗口平均, 对数轴 4.9 Hz ~ 5 kHz)</div><canvas id="spec"></canvas></div>
 <div class="card wide">
-  <div class="label">ADC 码值 (窗口统计)</div>
+  <div class="label">光照与量程统计 (窗口均值)</div>
   <div class="cards" style="margin:0">
-    <div><div class="label">Max</div><div class="value" style="font-size:18px" id="vmax">--</div></div>
-    <div><div class="label">Min</div><div class="value" style="font-size:18px" id="vmin">--</div></div>
-    <div><div class="label">Average</div><div class="value" style="font-size:18px" id="vavg">--</div></div>
+    <div><div class="label">Max (ADC)</div><div class="value" style="font-size:18px" id="vmax">--</div></div>
+    <div><div class="label">Min (ADC)</div><div class="value" style="font-size:18px" id="vmin">--</div></div>
+    <div><div class="label">Average (ADC)</div><div class="value" style="font-size:18px" id="vavg">--</div></div>
+    <div><div class="label">参考照度 (非计量)</div><div class="value" style="font-size:18px" id="luxest">--</div></div>
   </div>
+  <div class="btn2" style="align-items:center;flex-wrap:wrap">
+    <button onclick="bgAct('capture')">设当前为关灯背景</button>
+    <button onclick="bgAct('clear')">清除背景</button>
+    <span class="meta">白天靠窗测前先关灯采基准，检测太阳光是否稀释频闪指标</span>
+  </div>
+  <div class="trend-w" id="bgmsg" style="margin-top:8px">未采集背景基线（关灯点上方按钮即可启用自然光稀释自检）</div>
 </div>
 <div class="meta" id="meta">未连接, 等待 WebSocket...</div>
 </section>
@@ -886,6 +896,13 @@ function clsUpdate(c){
 clsRefresh();
 
 function retry(){clearTimeout(tmr);tmr=setTimeout(connect,2000);}
+async function bgAct(act){
+  try{
+    const r=await fetch('/api/bg?act='+encodeURIComponent(act),{method:'POST'});
+    if(!r.ok)throw new Error(r.status);
+  }catch(e){alert('背景基线操作失败: '+e);}
+}
+
 function connect(){
   clearTimeout(tmr);
   try{ws=new WebSocket('ws://'+location.host+'/ws');}catch(e){retry();return;}
@@ -928,6 +945,21 @@ function render(d){
   $('vmax').textContent=d.vmax;
   $('vmin').textContent=d.vmin;
   $('vavg').textContent=d.vavg.toFixed(1);
+  $('luxest').innerHTML=(d.lux!=null&&d.lux>=0)?('~'+Math.round(d.lux)+' <small>lx</small>'):'<small><a href="/setup" style="color:#58a6ff;text-decoration:none">未标定 · 去设置</a></small>';
+  const bgm=$('bgmsg');
+  if(!d.bgdc||d.bgdc<=0){
+    bgm.className='trend-w';
+    bgm.textContent='未采集背景基线（白天靠窗测试前可先关灯点击「设当前为关灯背景」）';
+  }else if(!(d.pst_nb>0||d.svm_nb>0)){
+    bgm.className='trend-w';
+    bgm.textContent='已记录关灯背景 '+d.bgdc.toFixed(0)+' ADC，请开灯测量（点「清除背景」退出）';
+  }else if((d.bgpct||0)>=30){
+    bgm.className='trend-w w-org';
+    bgm.textContent='注意：背景自然光占 '+d.bgpct.toFixed(0)+'%（'+d.bgdc.toFixed(0)+'/'+d.vavg.toFixed(0)+' ADC），正在稀释频闪读数！扣除直流背景估算灯具等效 Pst ≈ '+d.pst_nb.toFixed(2)+' · SVM ≈ '+d.svm_nb.toFixed(2);
+  }else{
+    bgm.className='trend-w w-grn';
+    bgm.textContent='背景杂光占比 '+(d.bgpct||0).toFixed(0)+'%（'+d.bgdc.toFixed(0)+' ADC），稀释影响较小（扣除估算 Pst ≈ '+d.pst_nb.toFixed(2)+' · SVM ≈ '+d.svm_nb.toFixed(2)+'）';
+  }
   lastFreq=d.freq;
   const z=$('zone');
   z.textContent=VNAME[d.zcode]||d.zone;
@@ -1134,10 +1166,10 @@ static int jsonSummary(char *dst, size_t cap, const ClassroomSummary &sm)
 static const char SETUP_HTML[] PROGMEM = R"rawliteral(
 <!doctype html><html lang=zh><head><meta charset=utf-8>
 <meta name=viewport content="width=device-width,initial-scale=1">
-<title>LightSense WiFi 配置</title>
+<title>LightSense 配置与升级</title>
 <style>
-body{font-family:system-ui,'Microsoft YaHei',sans-serif;background:#0f172a;color:#e2e8f0;display:flex;justify-content:center;padding:24px;margin:0}
-form{background:#1e293b;padding:20px;border-radius:12px;max-width:420px;width:100%}
+body{font-family:system-ui,'Microsoft YaHei',sans-serif;background:#0f172a;color:#e2e8f0;display:flex;flex-direction:column;align-items:center;gap:14px;padding:24px;margin:0}
+form{background:#1e293b;padding:20px;border-radius:12px;max-width:420px;width:100%;box-sizing:border-box}
 h2{margin:0 0 12px;font-size:18px}p{font-size:12px;color:#94a3b8;margin:6px 0}
 label{display:block;margin:10px 0 4px;font-size:13px;color:#94a3b8}
 input,select{width:100%;box-sizing:border-box;padding:8px;border-radius:6px;border:1px solid #334155;background:#0f172a;color:#e2e8f0}
@@ -1146,6 +1178,8 @@ input,select{width:100%;box-sizing:border-box;padding:8px;border-radius:6px;bord
 button{margin-top:16px;width:100%;padding:10px;border:0;border-radius:8px;background:#2b6cb0;color:#fff;font-size:15px}
 button:disabled{opacity:.5}.msg{margin-top:10px;font-size:13px;color:#7dd3fc}
 .st{margin-top:14px;font-size:13px}
+.opw{height:8px;background:#0f172a;border-radius:4px;overflow:hidden;margin-top:10px;display:none}
+.opb{height:100%;width:0;background:#38bdf8;transition:width .2s}
 </style></head><body><form id=f>
 <h2>WiFi 联网配置</h2>
 <p>参数存设备本地 NVS, 不上传; 用于教室现场 STA 联网与 NTP 校时 (OneNET 暂停使用)</p>
@@ -1163,6 +1197,22 @@ button:disabled{opacity:.5}.msg{margin-top:10px;font-size:13px;color:#7dd3fc}
 <button id=b type=submit>保存并重启</button>
 <div class=msg id=m></div>
 <div class=st id=s></div>
+</form>
+<form id=otaf>
+<h2>固件无线升级 (OTA)</h2>
+<p>选择 PlatformIO 编译生成的 firmware.bin（升级期间请勿断电，完成后自动重启，NVS 记录保留）</p>
+<input id=otafile type=file accept=".bin">
+<div class=opw id=opw><div class=opb id=opb></div></div>
+<button id=otab type=submit style="background:#238636">上传并升级固件</button>
+<div class=msg id=otam></div>
+</form>
+<form id=calf>
+<h2>参考照度线性标定</h2>
+<p>公式：参考照度 (~lx) = slope × ADC + offset。对比标准照度计拟合后填入（slope 填 0 表示恢复未标定，NVS 断电保存）</p>
+<label>斜率 slope (lx / ADC)</label><input id=calslope type=number step=any placeholder="例如 0.25 (未标定填 0)">
+<label>截距 offset (lx)</label><input id=caloff type=number step=any placeholder="例如 -12.0">
+<button id=calb type=submit>保存照度标定</button>
+<div class=msg id=calm></div>
 </form>
 <script>
 fetch('/api/cloud').then(r=>r.json()).then(c=>{
@@ -1195,6 +1245,41 @@ f.onsubmit=async e=>{
  try{const r=await fetch('/setup',{method:'POST',body:b2});
      m.textContent=await r.text();if(!r.ok)b.disabled=false;}
  catch(err){m.textContent='已发送, 设备重启中...';}
+};
+otaf.onsubmit=e=>{
+ e.preventDefault();
+ const file=otafile.files&&otafile.files[0];
+ if(!file){otam.textContent='请先选择 .bin 固件文件';return;}
+ otab.disabled=true;opw.style.display='block';opb.style.width='0%';otam.textContent='准备上传...';
+ const fd=new FormData();fd.append('firmware',file);
+ const xhr=new XMLHttpRequest();
+ xhr.open('POST','/ota',true);
+ xhr.upload.onprogress=ev=>{
+  if(ev.lengthComputable){
+   const pct=Math.min(100,Math.round(ev.loaded*100/ev.total));
+   opb.style.width=pct+'%';otam.textContent='上传写入中 '+pct+'%...';
+  }
+ };
+ xhr.onload=()=>{
+  otam.textContent=xhr.responseText||('HTTP '+xhr.status);
+  if(xhr.status!==200)otab.disabled=false;
+ };
+ xhr.onerror=()=>{otam.textContent='连接断开 (若刚传完 100%, 设备可能已在重启)';otab.disabled=false;};
+ xhr.send(fd);
+};
+fetch('/api/cal').then(r=>r.json()).then(c=>{
+ calslope.value=c.slope||0;caloff.value=c.offset||0;
+ calm.textContent=c.calibrated?('已标定: ~lx = '+c.slope+'×ADC + ('+c.offset+')'):'当前未标定 (仅显示 ADC 码)';
+}).catch(()=>{});
+calf.onsubmit=async e=>{
+ e.preventDefault();calb.disabled=true;calm.textContent='保存中...';
+ try{
+  const s=parseFloat(calslope.value||'0')||0,o=parseFloat(caloff.value||'0')||0;
+  const r=await fetch('/api/cal?slope='+encodeURIComponent(s)+'&offset='+encodeURIComponent(o),{method:'POST'});
+  const j=await r.json();
+  calm.textContent=j.calibrated?('已保存标定: slope='+j.slope+', offset='+j.offset):'已清除标定 (恢复显示 ADC 码)';
+ }catch(err){calm.textContent='保存失败: '+err;}
+ calb.disabled=false;
 };
 </script></body></html>)rawliteral";
 
@@ -1493,6 +1578,98 @@ bool webdashBegin(void)
                           { ESP.restart(); });
         req->send(200, "text/plain; charset=utf-8", "已保存, 设备正在重启...");
     });
+
+    // 固件无线升级 (OTA): 流式写入双 OTA 分区, 升级期间暂停 ADC DMA 与 OLED 主循环
+    static bool otaRejected = false;
+    static int otaHttpErr = 400;
+    static char otaErr[96] = "";
+    server.on("/ota", HTTP_POST,
+        [](AsyncWebServerRequest *req)
+        {
+            if (otaRejected)
+            {
+                adcDmaSetPaused(false);
+                oledSetOtaStatus(false, 0);
+                req->send(otaHttpErr, "text/plain; charset=utf-8", otaErr[0] ? otaErr : "升级失败");
+                return;
+            }
+            if (!Update.isFinished())
+            {
+                adcDmaSetPaused(false);
+                oledSetOtaStatus(false, 0);
+                req->send(400, "text/plain; charset=utf-8", "未接收到有效固件文件");
+                return;
+            }
+            req->onDisconnect([]()
+                              { ESP.restart(); });
+            req->send(200, "text/plain; charset=utf-8", "升级成功, 设备正在重启...");
+        },
+        [](AsyncWebServerRequest *req, const String &filename, size_t index, uint8_t *data, size_t len, bool final)
+        {
+            (void)filename;
+            if (index == 0)
+            {
+                otaRejected = false;
+                otaHttpErr = 400;
+                otaErr[0] = 0;
+                if (classroomIsRunning())
+                {
+                    otaRejected = true;
+                    otaHttpErr = 409;
+                    snprintf(otaErr, sizeof(otaErr), "教室测量进行中, 请等待结束后再升级");
+                    return;
+                }
+                if (len < 1 || data[0] != 0xE9)
+                {
+                    otaRejected = true;
+                    snprintf(otaErr, sizeof(otaErr), "无效固件 (魔数错误, 请选择 firmware.bin)");
+                    return;
+                }
+                adcDmaSetPaused(true);
+                oledSetOtaStatus(true, 0);
+                if (!Update.begin(UPDATE_SIZE_UNKNOWN))
+                {
+                    otaRejected = true;
+                    snprintf(otaErr, sizeof(otaErr), "Update.begin 失败: %s", Update.errorString());
+                    adcDmaSetPaused(false);
+                    oledSetOtaStatus(false, 0);
+                    return;
+                }
+                Serial.println("OTA    : upload started");
+            }
+            if (otaRejected)
+                return;
+            if (len > 0)
+            {
+                if (Update.write(data, len) != len)
+                {
+                    otaRejected = true;
+                    snprintf(otaErr, sizeof(otaErr), "写入失败: %s", Update.errorString());
+                    Update.abort();
+                    adcDmaSetPaused(false);
+                    oledSetOtaStatus(false, 0);
+                    return;
+                }
+                size_t tot = req->contentLength();
+                uint8_t pct = (tot > 0) ? (uint8_t)(((index + len) * 100) / tot) : 0;
+                if (pct > 99) pct = 99;
+                oledSetOtaStatus(true, pct);
+            }
+            if (final)
+            {
+                if (!Update.end(true))
+                {
+                    otaRejected = true;
+                    snprintf(otaErr, sizeof(otaErr), "校验失败: %s", Update.errorString());
+                    Update.abort();
+                    adcDmaSetPaused(false);
+                    oledSetOtaStatus(false, 0);
+                    return;
+                }
+                oledSetOtaStatus(true, 100);
+                Serial.printf("OTA    : success (%u bytes), rebooting...\n", (unsigned)(index + len));
+            }
+        });
     server.on("/api/cloud", HTTP_GET, [](AsyncWebServerRequest *req)
     {
         char ssid[33], pass[65], pid[25], dev[25], tok[257];
@@ -1538,6 +1715,44 @@ bool webdashBegin(void)
         req->send(200, "application/json", json);
     });
 
+    server.on("/api/bg", HTTP_POST, [](AsyncWebServerRequest *req)
+    {
+        String act = req->hasParam("act") ? req->getParam("act")->value() : String("capture");
+        if (act == "clear")
+            flickerBgClear();
+        else
+            flickerBgCaptureFromLast();
+        char buf[64];
+        snprintf(buf, sizeof(buf), "{\"ok\":1,\"bg_dc\":%.1f}", flickerBgGet());
+        req->send(200, "application/json", buf);
+    });
+
+    server.on("/api/cal", HTTP_GET, [](AsyncWebServerRequest *req)
+    {
+        float sl = 0.0f, off = 0.0f;
+        flickerCalGet(&sl, &off);
+        char buf[128];
+        snprintf(buf, sizeof(buf), "{\"ok\":1,\"calibrated\":%u,\"slope\":%.6f,\"offset\":%.3f}",
+                 (unsigned)(sl > 0.0f), sl, off);
+        req->send(200, "application/json", buf);
+    });
+
+    server.on("/api/cal", HTTP_POST, [](AsyncWebServerRequest *req)
+    {
+        float sl = req->hasParam("slope") ? req->getParam("slope")->value().toFloat() : 0.0f;
+        float off = req->hasParam("offset") ? req->getParam("offset")->value().toFloat() : 0.0f;
+        if (!flickerCalSet(sl, off))
+        {
+            req->send(400, "application/json", "{\"err\":\"bad params\"}");
+            return;
+        }
+        flickerCalGet(&sl, &off);
+        char buf[128];
+        snprintf(buf, sizeof(buf), "{\"ok\":1,\"calibrated\":%u,\"slope\":%.6f,\"offset\":%.3f}",
+                 (unsigned)(sl > 0.0f), sl, off);
+        req->send(200, "application/json", buf);
+    });
+
     server.addHandler(&ws);
     server.begin();
 
@@ -1564,6 +1779,8 @@ static size_t buildJson(const FlickerSnapshot *s)
     bool ok = appendFmt(jsonBuf, sizeof(jsonBuf), &n,
                         "{\"seq\":%lu,\"samples\":%lu,\"ovf\":%lu,"
                         "\"vmax\":%u,\"vmin\":%u,\"vavg\":%.1f,"
+                        "\"lux\":%.1f,\"bgdc\":%.1f,\"bgpct\":%.1f,"
+                        "\"pst_nb\":%.3f,\"svm_nb\":%.3f,"
                         "\"flk\":%.2f,\"fi\":%.3f,\"pst\":%.3f,"
                         "\"svm\":%.3f,\"freq\":%.2f,"
                         "\"zcode\":%u,\"zone\":\"%s\","
@@ -1571,6 +1788,7 @@ static size_t buildJson(const FlickerSnapshot *s)
                         (unsigned long)s->seq, (unsigned long)s->samples,
                         (unsigned long)s->overflow,
                         (unsigned)s->vmax, (unsigned)s->vmin, s->vavg,
+                        s->luxEst, s->bgDcAdc, s->bgRatioPct, s->pstDeBg, s->svmDeBg,
                         s->flickerPercent, s->flickerIndex, s->pstLM, s->svm,
                         s->freqHz,
                         (unsigned)s->zone, zone);

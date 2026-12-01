@@ -12,3 +12,6 @@ bool adcDmaReadBlock(float *out);
 
 // 取出并清零累计的 DMA 溢出计数 (用于统计报告中显示)
 uint32_t adcDmaTakeOverflow(void);
+
+// 暂停/恢复 ADC DMA 采样 (跨任务安全, 由主循环 adcDmaReadBlock 执行实际启停; OTA 升级期间使用)
+void adcDmaSetPaused(bool paused);

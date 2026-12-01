@@ -18,3 +18,7 @@ void oledShow(const FlickerSnapshot *snap);
 // 按键事件处理 (v1.3, 主循环上下文调用): 更新页面/光标 → 执行动作 → 立即重绘
 // ev 为 keypad.h 事件码 (KEY_UP/DOWN/OK/LEFT/RIGHT); 未接模块时直接返回
 void oledHandleKey(uint8_t ev);
+
+// OTA 升级状态设置 (跨任务安全, 由 webdash 上传回调写入) 与主循环刷新
+void oledSetOtaStatus(bool active, uint8_t pct);
+bool oledTickOta(void);

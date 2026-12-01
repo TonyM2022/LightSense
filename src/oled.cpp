@@ -40,6 +40,12 @@ static char s_msg[26] = "";
 static bool s_resActive = false;
 static uint16_t s_resTaskId = 0;
 
+// OTA 升级提示状态 (async_tcp 写, 主循环 oledTickOta 读并绘制, 保证 u8g2 单任务访问)
+static volatile bool s_otaActive = false;
+static volatile uint8_t s_otaPct = 0;
+static uint8_t s_otaLastPct = 255;
+static uint32_t s_otaLastDrawMs = 0;
+
 static void oledMsg(const char *txt)   // 设置临时提示 (下次绘制显示在底行)
 {
     strncpy(s_msg, txt, sizeof(s_msg) - 1);
@@ -331,7 +337,10 @@ static void drawMeterPage(const FlickerSnapshot *snap)
     u8g2.drawUTF8(4, 52, buf);
     snprintf(buf, sizeof(buf), "SVM %.2f", snap->svm);
     u8g2.drawUTF8(67, 52, buf);
-    snprintf(buf, sizeof(buf), "ADC %.0f", snap->vavg);
+    if (snap->luxEst >= 0.0f)
+        snprintf(buf, sizeof(buf), "~%.0flx", snap->luxEst);
+    else
+        snprintf(buf, sizeof(buf), "ADC %.0f", snap->vavg);
     u8g2.drawUTF8(4, 63, buf);
     snprintf(buf, sizeof(buf), "FI %.2f", snap->flickerIndex);
     u8g2.drawUTF8(67, 63, buf);
@@ -498,7 +507,10 @@ static void drawClassroomPage(const FlickerSnapshot *snap)
             }
 
             // 4. 底行实时参考值 (光照/Pst/SVM)
-            snprintf(buf, sizeof(buf), "ADC%.0f P%.1f S%.2f", snap->vavg, snap->pstLM, snap->svm);
+            if (snap->luxEst >= 0.0f)
+                snprintf(buf, sizeof(buf), "~%.0flx P%.1f S%.2f", snap->luxEst, snap->pstLM, snap->svm);
+            else
+                snprintf(buf, sizeof(buf), "ADC%.0f P%.1f S%.2f", snap->vavg, snap->pstLM, snap->svm);
             u8g2.drawUTF8(3, 62, buf);
         }
         else
@@ -852,4 +864,41 @@ void oledHandleKey(uint8_t ev)
     }
 
     drawAll(flickerSnapshot());             // 立即重绘 (不等报告窗口)
+}
+
+void oledSetOtaStatus(bool active, uint8_t pct)
+{
+    s_otaPct = (pct > 100) ? 100 : pct;
+    s_otaActive = active;
+    if (!active)
+        s_otaLastPct = 255;
+}
+
+bool oledTickOta(void)
+{
+    if (!s_otaActive)
+        return false;
+    if (!s_enabled)
+        return true;
+
+    uint8_t pct = s_otaPct;
+    uint32_t now = millis();
+    if (pct != s_otaLastPct || now - s_otaLastDrawMs >= 300)
+    {
+        s_otaLastPct = pct;
+        s_otaLastDrawMs = now;
+        u8g2.clearBuffer();
+        u8g2.setFont(u8g2_font_wqy16_t_gb2312);
+        const char *title = "固件升级中";
+        u8g2.drawUTF8(64 - u8g2.getUTF8Width(title) / 2, 24, title);
+        u8g2.drawFrame(14, 32, 100, 10);
+        if (pct > 0)
+            u8g2.drawBox(14, 32, pct, 10);
+        u8g2.setFont(u8g2_font_wqy12_t_gb2312);
+        char buf[16];
+        snprintf(buf, sizeof(buf), "%u%%", (unsigned)pct);
+        u8g2.drawUTF8(64 - u8g2.getUTF8Width(buf) / 2, 57, buf);
+        u8g2.sendBuffer();
+    }
+    return true;
 }

@@ -14,6 +14,8 @@ static uint32_t dbgTimeout = 0;                            // 读取超时次数
 static uint32_t lastDbgMs = 0;                             // 上次诊断输出时间
 static bool chunkLogged = false;                           // 首片大小是否已打印
 static bool rawLogged = false;                             // 首块样本是否已打印
+static volatile bool dmaPaused = false;                    // OTA 期间暂停请求 (async_tcp 写, loop 读)
+static bool dmaHwStopped = false;                          // 硬件是否已停止 (仅 loop 访问)
 
 bool adcDmaBegin(void)
 {
@@ -70,6 +72,24 @@ bool adcDmaBegin(void)
 
 bool adcDmaReadBlock(float *out)
 {
+    if (dmaPaused)
+    {
+        if (!dmaHwStopped)
+        {
+            adc_digi_stop();
+            dmaHwStopped = true;
+            Serial.println("ADC DMA paused for OTA.");
+        }
+        delay(10);
+        return false;
+    }
+    if (dmaHwStopped)
+    {
+        adc_digi_start();
+        dmaHwStopped = false;
+        Serial.println("ADC DMA resumed.");
+    }
+
     // 周期诊断输出 (每 2 s)
     if (millis() - lastDbgMs >= 2000)
     {
@@ -143,4 +163,9 @@ uint32_t adcDmaTakeOverflow(void)
     uint32_t cnt = overflowCnt;
     overflowCnt = 0;
     return cnt;
+}
+
+void adcDmaSetPaused(bool paused)
+{
+    dmaPaused = paused;
 }

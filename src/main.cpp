@@ -111,6 +111,7 @@ void setup()
 
     flickerResetWindow();
     flickerResetLowFreq();
+    flickerCalBegin();
 
     ledPwmBegin();                        // LED PWM 输出 (默认常亮, 网页可切换)
 
@@ -138,6 +139,12 @@ void setup()
 void loop()
 {
     cloudTick();                          // 云端状态机 + 上报/补传 (未配置时直接返回, 零开销)
+
+    if (oledTickOta())
+    {
+        adcDmaReadBlock(blockBuf);        // OTA 期间停机并让出 CPU
+        return;
+    }
 
     // 按键事件: 更新页面/光标 → 执行动作 (LED 模式/教室开始) → OLED 立即重绘
     // (主循环上下文, 与 classroomOnWindow 零竞态; 每圈最多处理一个事件, 够用)

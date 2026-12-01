@@ -429,7 +429,10 @@ Zone     : Light+Pst+SVM FAIL-BOTH
 | POST | `/api/inspect/start?room=教室号&scene=场景&ins=巡检人&t=Unix秒` | 新建巡检任务并置为当前（room 必填；已有进行中任务 / 任务已满 / 正在测量返回 409） |
 | POST | `/api/inspect/finish` | 结束当前巡检任务（不要求 5 点齐全） |
 | POST | `/api/inspect/abort` | 中止当前巡检任务（已测记录保留） |
-| GET | `/setup` | 联网配置页面（WiFi 账号/密码，存 NVS；v1.6.5 起 OneNET 产品 ID/设备名/Token 输入框隐藏） |
+| GET | `/setup` | 联网配置页面（WiFi 账号/密码，存 NVS；含 `/ota` 与照度参考标定表单） |
+| POST | `/ota` | 固件在线升级（multipart 上传 `.bin`，校验 `0xE9` 魔数；教室测量中返回 409；成功后自动重启） |
+| POST | `/api/bg?act=capture\|clear` | 自然光稀释自检：将当前关灯窗口均值设为背景基准直流或清除 |
+| GET/POST | `/api/cal?slope=...&offset=...` | 查询或写入参考照度线性标定参数（NVS `cal`，标定后 OLED 自动显示 `~xxxlx`） |
 
 ### 自测参考值（LED 自测档，外接 LED 方波 50% 占空比）
 
@@ -480,6 +483,7 @@ Zone     : Light+Pst+SVM FAIL-BOTH
 | v1.6.7 | OLED 开机 logo：`oledBegin()` 初始化后绘制一帧 C 版图形主导 logo（镜头圆环 + 频闪波形 + `LightSense` 字标，`u8g2_font_logisoso16_tf`，宽 92 px），复用现有 1 KB 全缓冲整帧发送，无 new / 无堆 / 无额外静态缓冲。教室巡检结果页：5/5 结束巡检后进入全屏瞬态页，显示教室号 + 完成度、A/B/C 结论反白条、C/LF/RF/LB/RB 五点判定格（合/超/双/暗/亮/免/-），任意键退出（上下/OK 回第 1 步菜单、左右保留切页意图），只读任务与记录、不改 NVS 与网页/CSV；配套 OLED 草图与设计稿收入 `docs/oled-screens/`。实测占用 RAM 44.7%、Flash 42.5% |
 | v1.6.8 | **双分支多分辨率 FFT**：新增低频高分辨率 Pst^LM 分支（20 ksps 经 8 点均值预抽取至 2.5 ksps → 4 阶 Butterworth 115 Hz 抗混叠低通 → 4× 抽取至 625 Hz，2048 点滑窗 3.28 s），频率分辨率 4.88 Hz → **0.305 Hz**（主分支 1/16），加权下限下探至 0.9 Hz，并补偿均值 sinc 与 LPF 在 ≤80 Hz 的微小滚降；<80 Hz 主频由该分支细化展示；滑窗预热约 3.3 s 内由主分支兜底，开机与每次教室测量开始时重置滑窗与滤波器状态，避免残留历史污染。**OLED 交互增强**：频闪仪页上下/OK 切换「指标摘要 ↔ 极简波形预览」（直流居中自适应包络、方波竖边连通）；教室页巡检进行中改为左侧 5 点教室平面点位图（黑板朝向、已测点位合/超状态、下一待测双框靶标）+ 右侧时长与操作栏，第 3 步启动预览复用同一平面图；测量运行中显示实时 Pst/SVM/光强并对过暗、超标反白警示，避免长测白测；顶栏右侧新增 WiFi 联网、后台测量（`●`）与步骤（1/3）指示。`/setup` 保存失败时恢复提交按钮，防止页面卡死无反馈。实测占用 RAM 47.2%、Flash 42.8% |
 | v1.6.9 | 代码安全与状态同步加固：修复常亮/5 kHz 灯具实测 `SVM=0` 被误显为 `--` 的问题；`classroomClear()` 与网页按钮联动防止测量中误清空；OLED 侧结束巡检与跳过 WS 广播时网页端自动同步刷新；新增 `appendFmt()` 安全追加与 `jsonEscape()` 控制字符过滤；修复趋势页旧记录 `EXEMPT` 误报、复测光照缺省误报及输入框焦点覆盖；完善 `ledPwmSetMode` 输出模式与 PWM 切换顺序，补充 OLED 标签宽度下限保护与引脚注释同步 |
+| v1.6.10 | **Web OTA 在线升级**：新增 `POST /ota`（校验 `0xE9` 魔数、教室测量中返回 409 保护、升级期间暂停 ADC DMA 并在 OLED 显示实时进度，完成后自动重启）。**参考照度线性标定**：新增 `GET/POST /api/cal` 与 `/setup` 表单，NVS `cal` 持久化 `lux = slope * ADC + offset`，标定后网页与 OLED 显示 `~xxxlx`。**自然光直流稀释自检**：新增 `POST /api/bg?act=capture\|clear`，记录关灯背景直流并实时计算占比及扣除背景后的等效 `Pst^LM`/`SVM`，占比 ≥30% 提示白天假合格风险。**频闪算法微调**：35~80 Hz 人眼闪烁加权升级为 IEC 61000-4-15 六阶 Butterworth 滚降，主频搜索上限对齐 5.2 kHz 避免高频混叠抢占主频。**PC 智慧校园光健康驾驶舱**（`pc_cockpit/`）：纯 Python 标准库 + SQLite + 原生 Canvas，支持一键同步设备/CSV 批量导入、全校热力图与 5 点下钻、Theil-Sen 衰减预警榜及 OLED `Z001` 编号绑定。**文档与图示同步**：更新课题研究报告与 `docs/oled-screens/` 新版页面示意图 |
 
 ## 参考来源
 

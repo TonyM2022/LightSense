@@ -1,0 +1,180 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>LightSense 智慧校园光健康驾驶舱</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo-dot"></span>
+      <div>
+        <h1>LightSense 智慧校园光健康驾驶舱</h1>
+        <div class="sub">全校教学楼频闪热力图 · Theil-Sen 灯具衰减预测 · 本地离线大屏</div>
+      </div>
+      <span id="demoPill" class="pill pill-demo" style="display:none">含演示数据</span>
+    </div>
+
+    <div class="toolbar">
+      <div class="sync-group">
+        <input id="devHost" type="text" value="192.168.4.1" placeholder="设备 IP (如 192.168.4.1)">
+        <button class="btn btn-primary" id="btnSync" onclick="syncDevice()">一键同步设备</button>
+      </div>
+      <label class="btn" for="csvInput">导入 CSV</label>
+      <input id="csvInput" type="file" accept=".csv" multiple style="display:none" onchange="importCsvFiles(this.files)">
+      <select id="datasetSel" onchange="loadOverview()">
+        <option value="all">全部数据</option>
+        <option value="real">仅实测数据</option>
+        <option value="demo">仅演示数据</option>
+      </select>
+      <button class="btn" id="btnDemo" onclick="toggleDemo()">加载演示数据</button>
+      <button class="btn" id="btnBig" onclick="toggleBig()">投影模式</button>
+    </div>
+  </header>
+
+  <div id="toast" class="toast" style="display:none"></div>
+
+  <div id="oledBanner" class="oled-banner" style="display:none">
+    <span>检测到 OLED 离线自动编号教室（未绑定真实教室号）：</span>
+    <div id="oledChips" class="oled-chips"></div>
+  </div>
+
+  <section class="kpi-grid">
+    <div class="card kpi">
+      <div class="kpi-label">已巡检覆盖率</div>
+      <div class="kpi-val" id="kpiCov">--</div>
+      <div class="kpi-bar"><div id="kpiCovBar" class="kpi-fill"></div></div>
+      <div class="kpi-sub" id="kpiCovSub">共 0 条测点记录</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-label">教室合规率 (A 级)</div>
+      <div class="kpi-val text-ok" id="kpiPass">--</div>
+      <div class="kpi-sub" id="kpiGrades">A: 0 · B: 0 · C: 0</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-label">待整改风险教室</div>
+      <div class="kpi-val text-danger" id="kpiRisk">--</div>
+      <div class="kpi-sub" id="kpiRiskSub">C 整体风险 0 · B 局部风险 0</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-label">4 周内预计越限 / 光衰预警</div>
+      <div class="kpi-val text-warn" id="kpiUrgent">--</div>
+      <div class="kpi-sub" id="kpiDecaySub">光衰先兆灯具 0 盏</div>
+    </div>
+  </section>
+
+  <main class="main-grid">
+    <!-- 左+中：教学楼热力图 + 多元灯具横向对比榜 -->
+    <div class="left-col">
+      <section class="card panel-heat">
+        <div class="panel-hd">
+          <div>
+            <h2>教学楼光健康热力图</h2>
+            <div class="panel-sub">点击任意教室可下钻查看 5 点平面分布、整改建议与复测对比</div>
+          </div>
+          <div class="panel-ctrls">
+            <div id="bldTabs" class="seg-tabs"></div>
+            <select id="heatMetric" onchange="renderHeatmap()">
+              <option value="grade">综合等级 (A/B/C)</option>
+              <option value="pst">Pst^LM 峰值</option>
+              <option value="svm">SVM 峰值</option>
+              <option value="light">光照均值 (ADC)</option>
+            </select>
+          </div>
+        </div>
+
+        <div id="heatmapWrap" class="heatmap-wrap"></div>
+
+        <div id="heatLegend" class="legend"></div>
+      </section>
+
+      <section class="card panel-lamps">
+        <div class="panel-hd">
+          <div>
+            <h2>多元灯具横向对比榜 <span class="badge" id="lampCnt">0 盏</span></h2>
+            <div class="panel-sub">展示设备端「普通测量」采集的护眼台灯调光档位、走廊灯等独立灯具对比</div>
+          </div>
+          <div class="panel-ctrls">
+            <select id="lampFilter" onchange="renderStandaloneLamps()">
+              <option value="all">全部灯具</option>
+              <option value="fail">仅超标 / 异常</option>
+              <option value="pass">仅合规 PASS</option>
+            </select>
+          </div>
+        </div>
+        <div id="lampsWrap" class="lamps-wrap"></div>
+      </section>
+    </div>
+
+    <!-- 右栏：灯具衰减预警榜 + 双轴预测图 -->
+    <aside class="right-col">
+      <section class="card panel-rank">
+        <div class="panel-hd">
+          <div>
+            <h2>历史灯具衰减预警榜</h2>
+            <div class="panel-sub">Theil-Sen 稳健回归 · 按越限紧迫度排序</div>
+          </div>
+          <span class="badge" id="rankCount">0 盏可追踪</span>
+        </div>
+        <div id="rankList" class="rank-list"></div>
+      </section>
+
+      <section class="card panel-chart">
+        <div class="panel-hd">
+          <div>
+            <h2 id="chartTitle">灯具衰减双轴预测</h2>
+            <div class="panel-sub" id="chartSub">请选择上方预警榜中的灯具查看拟合与越限外推</div>
+          </div>
+          <select id="trendMetric" onchange="drawTrendChart()">
+            <option value="pst">左轴: Pst^LM (≤1.0)</option>
+            <option value="svm">左轴: SVM (≤0.4)</option>
+          </select>
+        </div>
+        <div class="chart-box">
+          <canvas id="trendCanvas"></canvas>
+        </div>
+        <div id="trendAlerts" class="trend-alerts"></div>
+      </section>
+    </aside>
+  </main>
+
+  <!-- 教室下钻弹窗 -->
+  <div id="roomModal" class="modal" style="display:none" onclick="if(event.target===this)closeModal()">
+    <div class="modal-card">
+      <div class="modal-hd">
+        <div>
+          <h3 id="mTitle">教室详情</h3>
+          <div class="panel-sub" id="mMeta">--</div>
+        </div>
+        <div class="modal-actions">
+          <button class="btn btn-sm" onclick="promptRenameCurrent()">重命名教室号</button>
+          <button class="btn btn-sm" onclick="closeModal()">关闭</button>
+        </div>
+      </div>
+
+      <div class="modal-body">
+        <div class="modal-top">
+          <div class="floorplan-card">
+            <div class="podium">黑板 / 讲台方向</div>
+            <div class="fp-grid" id="mFloorplan"></div>
+          </div>
+          <div class="summary-card">
+            <div id="mGrade" class="grade-big">--</div>
+            <div id="mStats" class="m-stats"></div>
+            <div id="mAdvice" class="m-advice"></div>
+          </div>
+        </div>
+
+        <div id="mCompareWrap" style="display:none">
+          <h4 class="sec-title">整改前后复测对比</h4>
+          <table class="tbl" id="mCompareTbl"></table>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

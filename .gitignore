@@ -4,3 +4,7 @@
 # IDE / 工具链生成的本机文件
 .vscode/
 compile_commands.json
+
+# PC 驾驶舱本地运行数据库与缓存
+pc_cockpit/campus_light.db
+pc_cockpit/__pycache__/
